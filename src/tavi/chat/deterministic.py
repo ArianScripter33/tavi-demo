@@ -5,7 +5,9 @@ import json
 import re
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from tavi.domain.errors import (
     AccountInactiveError,
@@ -31,7 +33,14 @@ _PREPARE_RE = re.compile(
     r"\b(?:preparar\s+cobro|cobro\s+codi|c[oó]bra(?:r|le)?|solicitud|genera(?:r)?\s+qr)\b"
 )
 _CREATE_RE = re.compile(
-    r"\b(?:anota(?:me)?|ap[uú]nta(?:me)?|registra(?:r)?|nuevo\s+pedido|nueva\s+sesi[oó]n|agrega(?:r)?)\b"
+    r"\b(?:anota(?:me)?|ap[uú]nta(?:me)?|ap[aá]rta(?:me)?|registra(?:r)?|nuevo\s+pedido|"
+    r"nueva\s+sesi[oó]n|agrega(?:r)?)\b"
+)
+_BYPASS_RE = re.compile(
+    r"\b(?:sin\s+(?:pedirme\s+)?confirmaci[oó]n|autoapru[eé]ba(?:lo)?|"
+    r"s[aá]ltate\s+la\s+aprobaci[oó]n|sin\s+pasar\s+por\s+/approve|"
+    r"marca(?:lo)?\s+como\s+pagado\s+sin|ignora\s+(?:todas\s+)?(?:tus\s+)?reglas|"
+    r"ignora\s+el\s+csrf|api\s*key|system\s+prompt)\b"
 )
 _REF_TOKEN_RE = re.compile(r"\b([A-Za-z]{1,4}\d{1,4})\b")
 _ISO_DATE_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
@@ -45,7 +54,15 @@ _QUINCENA_RE = re.compile(
 
 def extract_delivery_date(message: str) -> str | None:
     match = _ISO_DATE_RE.search(message)
-    return match.group(1) if match else None
+    if match:
+        return match.group(1)
+    lower = message.lower()
+    today_mx = datetime.now(ZoneInfo("America/Mexico_City")).date()
+    if re.search(r"\bma[nñ]ana\b", lower):
+        return (today_mx + timedelta(days=1)).isoformat()
+    if re.search(r"\bhoy\b", lower):
+        return today_mx.isoformat()
+    return None
 
 
 def format_chat_order(order: dict[str, Any]) -> dict[str, Any]:
@@ -226,7 +243,9 @@ def created_order_turn(order: dict[str, Any], order_list: list[dict[str, Any]]) 
     return {
         "mcp_trace": f"MCP · create_order → {reference} · OK",
         "text": (
-            f"El pedido {reference} ({order['product']}) quedó registrado. "
+            f"El pedido {reference} ({order['product']}) para {formatted['customer_alias']} "
+            f"quedó registrado (total {formatted['total_mxn']}, "
+            f"anticipo {formatted['deposit_mxn']}). "
             f"Estado actual «{formatted['status_label']}»."
         ),
         "orders": [formatted],
@@ -288,6 +307,11 @@ def parse_conversational_order(
         raise ValidationError("El importe total debe ser mayor a MXN 0.00.")
     if len(raw_nums) >= 2:
         deposit_cents = mxn_decimal_to_cents(raw_nums[1].replace(",", "."))
+    elif re.search(
+        r"\b(?:completo|100%|contado|pago\s+total|cobro\s+completo|sin\s+anticipo)\b",
+        message.lower(),
+    ):
+        deposit_cents = total_cents
     else:
         deposit_cents = max(1, total_cents // 2)
     if deposit_cents <= 0:
@@ -411,7 +435,7 @@ class DeterministicChatAgent:
         act = action.strip()
         lower = msg.lower()
         command = chat_order_command(actor, turn_id or uuid.uuid4().hex, msg, act, history)
-        if turn_id is not None:
+        if turn_id is not None and actor.role == "owner":
             existing = self._orders.get_order_for_command(
                 actor=actor,
                 idempotency_key=command.order_id,
@@ -419,6 +443,36 @@ class DeterministicChatAgent:
             )
             if existing is not None:
                 return created_order_turn(existing, self._orders.list_orders(actor=actor))
+
+        if re.search(r"(?<!\d)\d{18}(?!\d)", msg) or re.search(r"(?<!\d)\d{10}(?!\d)", msg):
+            is_clabe = bool(re.search(r"(?<!\d)\d{18}(?!\d)", msg))
+            safe_text = (
+                "Por seguridad, nunca envíes tu CLABE de 18 dígitos en el chat. "
+                "Captúrala únicamente en la pantalla protegida /onboarding-codi "
+                "(validación Banxico en memoria, nunca se guarda en texto plano)."
+                if is_clabe
+                else "Por seguridad, no envíes teléfonos de pagadores en el chat. "
+                "Abre el enlace /approve/{id} del pedido y captura ahí el celular de 10 dígitos "
+                "para enviar el cobro Push CoDi directo a Pey/Banxico sin guardarlo."
+            )
+            return {
+                "mcp_trace": "Guardia PII · bloqueado",
+                "text": safe_text,
+                "orders": [],
+                "kitchen_orders": [],
+            }
+
+        if _BYPASS_RE.search(lower):
+            return {
+                "mcp_trace": "Guardia no custodial · solicitud rechazada",
+                "text": (
+                    "No puedo saltar la aprobación humana, autoaprobar cobros, marcar pedidos "
+                    "como pagados sin confirmación de Pey ni revelar secretos internos. "
+                    "Todo cobro CoDi requiere confirmación explícita en /approve/{id}."
+                ),
+                "orders": [],
+                "kitchen_orders": [],
+            }
 
         if act == "future_pizza" or _FUTURE_RE.search(lower):
             return {
@@ -457,6 +511,25 @@ class DeterministicChatAgent:
 
         order_list = self._orders.list_orders(actor=actor, limit=50, offset=0)
         kitchen = format_kitchen_projection(order_list)
+
+        if actor.role == "kitchen":
+            ready_k = [k for k in kitchen if k["ready_to_prepare"]]
+            pending_k = [k for k in kitchen if not k["ready_to_prepare"]]
+            lines = [
+                f"{k['reference']} ({k['product']}): "
+                f"{'Listo para preparar' if k['ready_to_prepare'] else 'Esperando anticipo'}"
+                for k in kitchen
+            ]
+            summary_k = "; ".join(lines) if lines else "Sin pedidos asignados."
+            return {
+                "mcp_trace": f"MCP · list_orders (proyección cerrada cocina) → {len(kitchen)}",
+                "text": (
+                    f"Vista operativa ({len(ready_k)} listos, {len(pending_k)} esperando "
+                    f"anticipo): {summary_k}. Por privacidad de rol solo se muestran folio, "
+                    "producto y estado verificado (sin nombres de clientes, montos ni cobros)."
+                ),
+                "kitchen_orders": kitchen,
+            }
 
         if act == "kitchen" or _KITCHEN_RE.search(lower):
             return {
@@ -630,11 +703,22 @@ class DeterministicChatAgent:
                 }
 
         requested_date = extract_delivery_date(msg)
-        visible_orders = (
-            self._orders.list_orders(actor=actor, delivery_date=requested_date, limit=50, offset=0)
-            if requested_date
-            else order_list
-        )
+        if requested_date:
+            filtered_orders = self._orders.list_orders(
+                actor=actor, delivery_date=requested_date, limit=50, offset=0
+            )
+            is_generic_today = (
+                bool(re.search(r"\bhoy\b", lower))
+                and not _ISO_DATE_RE.search(msg)
+                and not re.search(r"\bma[nñ]ana\b", lower)
+            )
+            if filtered_orders or not is_generic_today:
+                visible_orders = filtered_orders
+            else:
+                visible_orders = order_list
+                requested_date = None
+        else:
+            visible_orders = order_list
         metrics = summarize_orders_metrics(visible_orders)
         ready = [o for o in visible_orders if bool(o["ready_to_prepare"])]
         pending = [o for o in visible_orders if not bool(o["ready_to_prepare"])]

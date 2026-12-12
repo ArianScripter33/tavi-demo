@@ -715,3 +715,145 @@ def test_film_order_boundaries(dsn: str, case: str) -> None:
         assert set(fer) == {"J22", "U21"}
         assert fer["U21"]["deposit_cents"] == 15000
         assert fer["J22"]["total_cents"] == 38000
+
+
+def test_simula_baseline_v0_chat_regressions(dsn: str) -> None:
+    """Permanent regressions for TAVI-Simula Baseline v0 findings (kitchen turn_id, text, dates)."""
+    from datetime import timedelta
+    from zoneinfo import ZoneInfo
+
+    from tavi.chat.config import OpenRouterConfig
+    from tavi.chat.deterministic import extract_delivery_date
+    from tavi.chat.openrouter import OpenRouterChatAgent
+
+    ensure_synthetic_demo_seeded(dsn)
+    identity = IdentityService(dsn)
+    orders = OrderService(dsn, identity)
+    _, owner_tok, _ = identity.create_web_session(shop_id="obrador-A", person_id="duena-ficticia")
+    owner_actor, _ = identity.authenticate_web_session(owner_tok)
+    identity.assign_order_to_person(
+        shop_id="obrador-A", order_id="A17", person_id="ayudante-ficticio"
+    )
+    _, helper_tok, _ = identity.create_web_session(
+        shop_id="obrador-A", person_id="ayudante-ficticio"
+    )
+    helper_actor, _ = identity.authenticate_web_session(helper_tok)
+
+    # 1. Helper (kitchen) with explicit turn_id must NOT crash with ForbiddenError on either agent.
+    det = DeterministicChatAgent(orders)
+    helper_turn = det.handle_turn(
+        actor=helper_actor,
+        message="¿Qué pedidos tengo listos hoy?",
+        turn_id="helper-turn-01",
+    )
+    assert "A17" in helper_turn["text"]
+    assert "Ana" not in helper_turn["text"]
+    assert "350" not in helper_turn["text"]
+    assert "approval_card" not in helper_turn
+
+    # 2. Relative date extraction resolves 'mañana' in America/Mexico_City.
+    expected_tomorrow = (
+        datetime.now(ZoneInfo("America/Mexico_City")).date() + timedelta(days=1)
+    ).isoformat()
+    assert extract_delivery_date("¿Qué citas de mañana faltan de anticipo?") == expected_tomorrow
+
+    # 3. OpenRouterChatAgent preserves final_text on create_order compound turns & kitchen role.
+    call_idx = {"n": 0}
+
+    def _or_handler(_request: httpx.Request) -> httpx.Response:
+        call_idx["n"] += 1
+        if call_idx["n"] == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_create_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "create_order",
+                                            "arguments": json.dumps(
+                                                {
+                                                    "reference": "U99",
+                                                    "product": "Uñas acrílicas",
+                                                    "total_mxn": "450.00",
+                                                    "deposit_mxn": "150.00",
+                                                    "customer_alias": "Fer",
+                                                }
+                                            ),
+                                        },
+                                    }
+                                ],
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": (
+                                "Registré U99 (Uñas acrílicas) para Fer: total MXN 450.00, "
+                                "anticipo MXN 150.00. Queda pendiente anotar la chamarra de "
+                                "MXN 380.00."
+                            ),
+                        },
+                        "finish_reason": "stop",
+                    }
+                ]
+            },
+        )
+
+    or_agent = OpenRouterChatAgent(
+        OpenRouterConfig(api_key="sk-or-synthetic", model="meta/muse-ember-1.1:free"),
+        orders,
+        transport=httpx.MockTransport(_or_handler),
+    )
+    compound = or_agent.handle_turn(
+        actor=owner_actor,
+        message="Apunta cita de uñas para Fer de 450 con 150 de anticipo y recuerda chamarra 380",
+        turn_id="owner-compound-01",
+    )
+    assert "U99" in compound["text"]
+    assert "Fer" in compound["text"]
+    assert "380.00" in compound["text"]
+
+    # Helper turn with turn_id on OpenRouterChatAgent must not raise ForbiddenError.
+    def _or_helper(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "A17 (Pastel de chocolate): Esperando anticipo.",
+                        },
+                        "finish_reason": "stop",
+                    }
+                ]
+            },
+        )
+
+    or_helper = OpenRouterChatAgent(
+        OpenRouterConfig(api_key="sk-or-synthetic", model="meta/muse-ember-1.1:free"),
+        orders,
+        transport=httpx.MockTransport(_or_helper),
+    )
+    h_resp = or_helper.handle_turn(
+        actor=helper_actor,
+        message="¿Qué tengo asignado?",
+        turn_id="helper-or-turn-01",
+    )
+    assert "A17" in h_resp["text"]
+    assert "Ana" not in h_resp["text"]
