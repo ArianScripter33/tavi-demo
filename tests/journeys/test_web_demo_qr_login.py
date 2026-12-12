@@ -215,7 +215,9 @@ def test_brand_static_assets_and_styled_html_across_all_views(dsn: str) -> None:
         assert "tavi-role-owner" in landing.text
         assert "tavi-role-kitchen" in landing.text
         assert "Empezar en WhatsApp" not in landing.text
-        assert "adultos encuestados" in landing.text
+        assert "73.9%" in landing.text
+        assert "PAIF 2026" in landing.text
+        assert "Circulares 9/2026" in landing.text
 
         sim = client.get("/simulador")
         assert sim.status_code == 200

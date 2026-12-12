@@ -376,10 +376,16 @@ input:focus-visible + label {
   border-top: 1px solid rgba(221, 213, 199, 0.65);
 }
 
-.tavi-story-grid, .tavi-stats-grid, .tavi-usecase-grid {
+.tavi-story-grid, .tavi-stats-grid, .tavi-stats-grid-4, .tavi-usecase-grid {
   display: grid;
   grid-template-columns: 1fr;
   gap: 14px;
+}
+
+@media (min-width: 720px) {
+  .tavi-stats-grid-4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 @media (min-width: 760px) {

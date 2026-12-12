@@ -248,7 +248,9 @@ def test_runtime_discovery_agent_card_whatsapp_flag_and_mcp_streamable_http(dsn:
         assert "Tus pedidos, clientes y cobros en lenguaje natural" in landing.text
         assert "Un mismo motor para cada negocio" in landing.text
         assert "Autoempleados y citas" in landing.text
-        assert "Revendedores y ventas en redes" in landing.text
+        assert "Oficios móviles y talleres" in landing.text
+        assert "Profesionistas independientes" in landing.text
+        assert "14 dic 2026" in landing.text
         assert "href='/ficha'" in landing.text
         assert "Ejemplo ficticio" in landing.text
         assert "A17 · Ana" in landing.text
