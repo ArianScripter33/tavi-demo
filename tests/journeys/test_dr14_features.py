@@ -655,3 +655,63 @@ def test_audit_regressions_revoked_whatsapp_unicode_phone_pii_and_balance(
     final_a17 = orders.get_order(actor=owner_actor, order_id=str(a17["order_id"]))
     assert final_a17["deposit_applied_cents"] == 70000
     assert final_a17["ready_to_prepare"] is True
+
+
+@pytest.mark.parametrize("case", ["karla", "martin", "diego"])
+def test_film_order_boundaries(dsn: str, case: str) -> None:
+    """Synthetic records only. No model, bank or messaging network."""
+    ensure_synthetic_demo_seeded(dsn)
+    identity = IdentityService(dsn)
+    orders = OrderService(dsn, identity)
+    _, token, _ = identity.create_web_session(shop_id="obrador-A", person_id="duena-ficticia")
+    owner, _ = identity.authenticate_web_session(token)
+    today, tomorrow = "2026-12-12", "2026-12-13"
+    rows = {
+        "karla": [
+            ("U21", "Fer", "Acrílicas", 45000, 15000, tomorrow),
+            ("J22", "Fer", "Chamarra", 38000, 38000, today),
+        ],
+        "martin": [
+            ("T42", "Torres", "Minisplit", 240000, 240000, today),
+            ("T43", "Luna", "Mantenimiento", 80000, 80000, tomorrow),
+        ],
+        "diego": [
+            ("S09", "Rodrigo", "Sesión", 85000, 85000, today),
+            ("S10", "Laura", "Sesión", 85000, 30000, tomorrow),
+            ("S11", "Carlos", "Sesión", 85000, 30000, tomorrow),
+        ],
+    }[case]
+    for ref, alias, product, total, deposit, day in rows:
+        orders.create_order(
+            actor=owner,
+            idempotency_key=f"film-{case}-{ref}",
+            order_id=ref,
+            reference=ref,
+            customer_alias=alias,
+            product=product,
+            total_cents=total,
+            deposit_cents=deposit,
+            delivery_date=day,
+        )
+    if case == "martin":
+        identity.assign_order_to_person(
+            shop_id="obrador-A", order_id="T42", person_id="ayudante-ficticio"
+        )
+        _, helper_token, _ = identity.create_web_session(
+            shop_id="obrador-A", person_id="ayudante-ficticio"
+        )
+        helper, _ = identity.authenticate_web_session(helper_token)
+        visible = {r["reference"] for r in orders.list_orders(actor=helper)}
+        assert visible & {"T42", "T43"} == {"T42"}
+    elif case == "diego":
+        appointments = orders.list_orders(actor=owner, delivery_date=tomorrow)
+        assert {r["reference"] for r in appointments if not r["ready_to_prepare"]} == {"S10", "S11"}
+    else:
+        fer = {
+            r["reference"]: r
+            for r in orders.list_orders(actor=owner)
+            if r["customer_alias"] == "Fer"
+        }
+        assert set(fer) == {"J22", "U21"}
+        assert fer["U21"]["deposit_cents"] == 15000
+        assert fer["J22"]["total_cents"] == 38000

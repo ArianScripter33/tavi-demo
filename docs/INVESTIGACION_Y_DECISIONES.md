@@ -38,23 +38,60 @@ Al cruzar el costo real con IVA de links/terminales frente al costo de mensajer�
 | **5. Psicólogos y fisioterapeutas independientes (RESICO)** | `24/30` | Honorarios deducibles únicamente por medio electrónico, recordatorios de citas sin confirmar y resúmenes conciliados desde cualquier agente vía **MCP**. | `GET /simulador` → pestaña *Fisioterapeuta* |
 | **6. Estética canina y veterinaria de barrio** | `24/30` | Proteger mesas de *grooming* de 2 h ante cancelaciones con clientela urbana bancarizada y recurrencia cada 3–4 semanas. | `GET /simulador` → pestaña *Estética canina* |
 
+### 2.1 Por qué este targeting importa para CoDi y Pey (denominador oficial y sensibilidad de impacto)
+
+**1. Denominador oficial masivo y desatendido (`[VERIFICADO]`):**
+Dentro de los **5,378,989 establecimientos de 0 a 5 personas** (`87.6%` del país; [INEGI CE 2024](https://www.inegi.org.mx/contenidos/saladeprensa/boletines/2025/ce/CE2024_def.pdf) / DENUE 05/2026) y los **13.34 millones de trabajadores por cuenta propia** ([INEGI ENOE 3T 2026](https://www.inegi.org.mx/contenidos/saladeprensa/boletines/2026/enoe/enoe2026_11.pdf)), tan solo **4 giros directamente medibles del clúster ganador suman `660,751` locales** con adopción web inferior al `3%`:
+
+| Giro directo en DENUE 05/2026 | Establecimientos (`[VERIFICADO]`) | Sitio web / rasgo operativo | Por qué el targeting evita fricción de fila y ERP |
+| --- | ---: | --- | --- |
+| Salones de uñas, belleza y estéticas | `296,918` | `1.3%` con web | Citas de 90–120 min (anticipo anti *no-show* + cobros en quincena). |
+| Panaderías, reposterías y tortillerías | `189,749` | `98.5%` micro | Encargos personalizados con anticipos idénticos y ayudante en cocina. |
+| Talleres mecánicos y servicios técnicos | `98,052` | `1.1%` con web | Tickets `MXN 800–4,000` en taller o domicilio; perfil alineado a Nivel 2 Bis. |
+| Consultorios independientes | `76,032` | `3.0%` con web | Honorarios deducibles únicamente por medio electrónico (RESICO). |
+
+**2. Por qué ataca exactamente el cuello de botella estructural de CoDi (`[VERIFICADO]`):**
+Según el [Informe Anual sobre las Infraestructuras de los Mercados Financieros 2025 de Banxico](https://www.banxico.org.mx/publicaciones-y-prensa/informe-anual-sobre-las-infraestructuras-de-los-me/%7BDF8FE964-F97C-1B2D-777B-B026EF74C9CF%7D.pdf) y [CNBV PAIF 2026](https://www.cnbv.gob.mx/Inclusi%C3%B3n/Documents/Panorama_2026_Version_Accesible.pdf), CoDi registró **`4.4 millones` de operaciones en todo 2025** (frente a `7,302.4M` de SPEI) y apenas `~2.6M` de sus `23.2M` cuentas validadas habían ejecutado al menos un pago. Al descartar deliberadamente micro-tickets `< MXN 150` (donde el efectivo domina `85.2%` según [ENIF 2024](https://www.inegi.org.mx/contenidos/saladeprensa/boletines/2025/enif/ENIF2024_RR.pdf) y las tarifas vigentes de [Meta WhatsApp Business API](https://developers.facebook.com/documentation/business-messaging/whatsapp/pricing?locale=es_LA) de `MXN 0.1565`/mensaje eliminan el margen) y empresas de `6–50` personas (donde `85.7%` ya cuenta con ERP/CFDI), TAVI concentra la activación de CoDi justo donde la ventana del **14 de diciembre de 2026** ([Circular 9/2026](https://www.banxico.org.mx/marco-normativo/normativa-emitida-por-el-banco-de-mexico/circular-14-2017/%7B7D40F0A1-70F8-74D8-8F82-D96401557147%7D.pdf) + tope `6,000 UDIs ≈ MXN 53,900` Circular 2/2025 + `Nivel 2 Bis` sin RFC Circular 11/2026) coincide con ahorro real de `4.1%–7.1%` frente a links de pago y necesidad semanal de conciliación.
+
+**3. Sensibilidad aritmética sobre el riel CoDi (`[ESCENARIO ARITMÉTICO · NO PROYECCIÓN COMERCIAL]`):**
+Suponiendo a modo puramente ilustrativo `20` cobros CoDi al mes por comercio activo con ticket medio de `MXN 800`:
+
+| Comercios activos (`%` de los `660,751` locales de 4 giros DENUE) | Operaciones CoDi / año | Proporción vs. CoDi nacional 2025 (`4.4M` ops) | Volumen transaccional / año | Ahorro estimado para comercios vs. links (`4%–7%`) |
+| --- | ---: | ---: | ---: | ---: |
+| `1,000` comercios (`0.15%`) | `240,000` | `~5.5%` | `MXN 192M` | `MXN 7.7M – 13.4M` |
+| `5,000` comercios (`0.76%`) | `1,200,000` | `~27.3%` | `MXN 960M` | `MXN 38.4M – 67.2M` |
+| `10,000` comercios (`1.51%`) | `2,400,000` | `~54.5%` | `MXN 1,920M` | `MXN 76.8M – 134.4M` |
+
+> **Límite epistémico (`[DESCONOCIDO]`):** esta tabla es aritmética de sensibilidad, no una proyección de ingresos ni captura garantizada. La tasa real de conversión, la retención tras los 1–5 días hábiles de alta bancaria ante Banxico y la disposición de pago de cada segmento requieren validación en campo con comercios reales.
+
 ---
 
 ## 3. Por qué WhatsApp-First + MCP (y no una PWA ni app descargable)
 
-La investigación empírica de 2025–2026 confirma que WhatsApp es el canal de entrada definitivo para la base micropyme mexicana, con dos matices arquitectónicos decisivos:
+La investigación documental motivó probar WhatsApp como entrada. Falta medir la activación frente a la web, el retorno semanal y la disposición de pago.
 
-1. **Por qué una PWA o app descargable pierde en adquisición:** el **97.3%** de los 104.9M de internautas en México usa smartphone y **90.6%** utiliza mensajería instantánea como actividad principal (INEGI ENDUTIH 2025), mientras solo **25.4%** de los negocios usa computadora (CE 2024), apenas **1.3%** de los 296,918 salones tiene sitio web (DENUE 05/2026) y la retención Día 1 global en apps financieras cayó a **12.5%** (Adjust 2025). Abrir un chat (`wa.link`) y operar citas, pedidos y saldos hablando normal elimina la barrera de descarga y configuración.
-2. **Web móvil instantánea reservada a 2 tarjetas de seguridad (3 segundos, sin instalar nada):** la web móvil se limita a `/approve/{id}` (aprobación humana en 1 toque con CSRF para emitir QR o Push CoDi, evitando que un agente mueva dinero solo) y `/onboarding-codi` (captura segura de CLABE sin pasar por el chat).
-3. **WhatsApp como embudo + MCP como foso interoperable:** bajo las tarifas de Meta vigentes desde octubre 2026 (`MXN 0.1565` por mensaje tras 1,000 gratis), el canal WhatsApp es altamente rentable en la **Zona Dulce (`MXN 350–6,000`, relación ahorro/costo modelada `10x–31x`)**, mientras el servidor **MCP** garantiza que el negocio del usuario viaja con él hacia Claude, ChatGPT, Muse o el asistente que domine en 2027, sin exigir hoy una suscripción externa pagada (a diferencia de implementaciones contables como Alegra MCP).
+El intervalo de MXN 350–6,000 es un supuesto de escenarios del estudio de verticales de diciembre de 2026. En repostería se exploraron anticipos de MXN 350–600. Registrar por separado el importe total, el anticipo y el saldo. Ningún rango acredita rentabilidad ni limita técnicamente el producto. El comprador candidato es quien pierde tiempo confirmando depósitos o coordinando a quien ejecuta el trabajo.
 
----
+## Qué puede reproducir el jurado · 12 de diciembre de 2026
+
+Desde la raíz con dependencias y PostgreSQL disponibles, ejecutar `uv run --locked --offline pytest -q -v tests/journeys/test_dr14_features.py -k film`. La base temporal se limpia entre casos. Las preguntas siguientes explican las verificaciones de dominio. El simulador presenta diálogos guionizados.
+
+| Pregunta ilustrativa | Qué comprueba la prueba local | Pendiente de comprobar |
+|---|---|---|
+| Karla · ¿Cuánto era de la chamarra? | Dos registros de Fer. U21 exige 150 de anticipo sobre 450. J22 registra 380 por la prenda. | Que el agente distinga una deuda de una venta nueva y responda correctamente tras abonos parciales. |
+| Martín · ¿Qué servicio le toca a mi ayudante? | El ayudante ve T42 y queda excluido de T43. | Aviso real al móvil tras verificar el abono. |
+| Diego · ¿Qué citas de mañana esperan anticipo? | Con fecha fija, devuelve S10 y S11 pendientes, excluye S09 de hoy. | Interpretar «mañana» en el horario del comercio y excluir una cita ya cubierta. |
+| Sofía · ¿Chocolate o vainilla? | En `tests/journeys/test_five_user_stories_e2e.py` se verifican anticipos iguales, duplicados y revocación con datos sintéticos. | Captura continua del piloto con verificación de Pey, A17 listo, B18 pendiente y vista de cocina. |
+
+**Reenvío y confianza.** En `tests/whatsapp/test_whatsapp_cloud_api.py`, el caso `test_unlinked_onboarding_buttons_example_mcp_prompt_and_human_handoff` prueba la entrega de instrucciones. La ficha, el manifiesto y la URL permiten revisar TAVI. Cada cliente decide si admite el conector. Para acreditar interoperabilidad, registrar una lectura autorizada de un folio sintético, revocar ese cliente, comprobar la denegación y repetir la lectura desde un segundo cliente autorizado. Distinguir apertura de ficha, autorización y ejecución efectiva.
+
+**Registro de ensayos.** Reportar versión, escenario, canal, modelo o agente determinista, contexto previo, resultado esperado y observado, latencia, reintentos, uso de respaldo y cambios persistidos. Contar por separado errores de interpretación, de permisos y de proveedor. Publicar solo casos ficticios y resultados agregados. Las conversaciones personales, credenciales, enlaces de sesión y datos bancarios quedan fuera.
 
 ## 4. Verificación reproducible del software
 
-Toda decisión anterior se comprueba directamente en este repositorio y en la demo pública:
+Recursos para reproducir el comportamiento técnico
 
-- **Simulador interactivo de las 6 verticales ganadoras (sin registro ni dinero real):** `GET /simulador`
+- **Simulador interactivo de las 6 verticales candidatas (sin registro ni dinero real):** `GET /simulador`
 - **Evidencia formal TLA+/TLC (`2,448` estados) y `6/6` contratos de arquitectura:** `GET /evidencia` y `specs/formal/pedidos/report.md`
 - **Ficha e interfaz MCP cerrada (`4` herramientas):** `GET /ficha`, `GET /.well-known/tavi-agent.json` y `POST /mcp`
-- **Suite automatizada sobre PostgreSQL 17 efímero:** `uv run pytest -q` (141 pruebas)
+- **Suite automatizada sobre PostgreSQL 17 efímero:** `uv run pytest -q` (`144` pruebas)
