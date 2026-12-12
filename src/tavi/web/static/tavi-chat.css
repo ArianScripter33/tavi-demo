@@ -656,3 +656,47 @@ button.tavi-top-pill {
   font-size: 0.74rem;
   color: var(--tavi-espresso);
 }
+
+/* Selector de las 6 verticales ganadoras en /simulador */
+.tavi-scenario-bar {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  padding: 8px 12px;
+  background: #201C1A;
+  border-bottom: 1px solid #302A26;
+  scrollbar-width: none;
+}
+
+.tavi-scenario-bar::-webkit-scrollbar { display: none; }
+
+.tavi-scenario-pill {
+  flex: 0 0 auto;
+  padding: 6px 11px;
+  border-radius: 999px;
+  border: 1px solid #3E3631;
+  background: #2A2522;
+  color: #D7CEC4;
+  font-family: var(--font-sans);
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.tavi-scenario-pill:hover { border-color: var(--tavi-emerald-bright); color: #FBF9F5; }
+
+.tavi-scenario-pill.is-active {
+  background: var(--tavi-emerald);
+  border-color: var(--tavi-emerald);
+  color: #FBF9F5;
+}
+
+.tavi-scenario-banner {
+  padding: 8px 14px;
+  background: rgba(14, 107, 78, 0.14);
+  border-bottom: 1px solid #302A26;
+  font-size: 0.78rem;
+  line-height: 1.4;
+  color: #D7E8DF;
+}

@@ -226,11 +226,15 @@ def test_brand_static_assets_and_styled_html_across_all_views(dsn: str) -> None:
         assert "https://tavi.example.mx/mcp" in sim.text
         assert "href='/login'" in sim.text
         assert "href='/demo?step=1'" in sim.text
+        for scenario in ("reposteria", "unas", "tecnico", "salud", "floreria", "mascotas"):
+            assert f"data-scenario='{scenario}'" in sim.text
 
         evidencia = client.get("/evidencia")
         assert evidencia.status_code == 200
         assert "2,448" in evidencia.text
         assert "NoLostEdit" in evidencia.text
+        assert "707" in evidencia.text
+        assert "Circular 9/2026" in evidencia.text
 
         demo_studio = client.get("/demo?step=1&caso=estudio")
         assert demo_studio.status_code == 200

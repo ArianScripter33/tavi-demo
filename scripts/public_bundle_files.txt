@@ -14,6 +14,7 @@ db/007_inbox_retry.sql
 db/008_pilot_web_sessions.sql
 docs/CONTRACT.md
 docs/ENTREGA_PUBLICA.md
+docs/INVESTIGACION_Y_DECISIONES.md
 docs/MVP.md
 docs/SEGURIDAD_Y_DATOS.md
 pyproject.toml

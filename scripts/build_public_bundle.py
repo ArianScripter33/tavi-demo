@@ -25,6 +25,7 @@ PUBLIC_INCLUDE_PATHS: tuple[str, ...] = (
     "docs/MVP.md",
     "docs/SEGURIDAD_Y_DATOS.md",
     "docs/ENTREGA_PUBLICA.md",
+    "docs/INVESTIGACION_Y_DECISIONES.md",
 )
 
 PRIVATE_PATH_NAMES = frozenset({"research", "outputs", ".private", ".git", "secrets", "work"})
@@ -63,7 +64,8 @@ uv run tavi-server
 - Servidor MCP remoto (Streamable HTTP): `POST /mcp`
 - Servidor MCP local (`stdio`): `uv run tavi-mcp`
 
-Consultar `docs/ENTREGA_PUBLICA.md` y `docs/CONTRACT.md` para instrucciones completas de evaluación.
+Consultar `docs/ENTREGA_PUBLICA.md`, `docs/INVESTIGACION_Y_DECISIONES.md` y `docs/CONTRACT.md`
+para instrucciones completas de evaluación y trazabilidad empírica de diseño.
 """
 
 

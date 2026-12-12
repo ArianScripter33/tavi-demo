@@ -17,7 +17,7 @@ y rutas privadas en el manifiesto. La copia anterior se reemplaza al completar l
 | Archivos aprobados de `src/tavi/`, `db/`, `tests/` y `specs/formal/pedidos/` | `research/`, `outputs/`, `.private/`, `.git/` (historial interno) |
 | `scripts/build_public_bundle.py` y su manifiesto | Ensayos internos y archivos locales fuera del manifiesto |
 | `pyproject.toml`, `.python-version`, `.importlinter`, `uv.lock`, `.env.example`, `.github/CODEOWNERS` | `.env`, `.env.*`, `secrets/`, credenciales reales o exportaciones bancarias |
-| `docs/CONTRACT.md`, `docs/MVP.md`, `docs/SEGURIDAD_Y_DATOS.md`, `docs/ENTREGA_PUBLICA.md` + `README.md` público generado | `docs/SINTESIS_ESTRATEGICA.md`, `docs/ADOPCION_Y_FINANCIAMIENTO.md`, `docs/DIRECCION_CREATIVA.md`, `docs/CODEX_HANDOFF.md` |
+| `docs/CONTRACT.md`, `docs/MVP.md`, `docs/SEGURIDAD_Y_DATOS.md`, `docs/ENTREGA_PUBLICA.md`, `docs/INVESTIGACION_Y_DECISIONES.md` + `README.md` público generado | `docs/SINTESIS_ESTRATEGICA.md`, `docs/ADOPCION_Y_FINANCIAMIENTO.md`, `docs/DIRECCION_CREATIVA.md`, `docs/CODEX_HANDOFF.md` |
 
 Generar el paquete limpio:
 
