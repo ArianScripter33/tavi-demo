@@ -12,8 +12,23 @@ from tavi.pey.config import PeyIntegrationConfig
 
 _CLABE_18_RE = re.compile(r"(?<!\d)\d{18}(?!\d)")
 _PHONE_10_RE = re.compile(r"(?<!\d)\d{10}(?!\d)")
+_NON_DIGIT_RE = re.compile(r"\D+")
 
 IssueOutcomeStatus = Literal["issued", "outcome_unknown", "failed_pre_send"]
+
+
+def validate_mx_payer_phone(raw: str) -> str:
+    """Validate and normalize a 10-digit Mexican mobile phone for Pey CoDi Push (POST /codi/pn)."""
+    digits = _NON_DIGIT_RE.sub("", raw.strip())
+    if len(digits) == 13 and digits.startswith("521"):
+        digits = digits[3:]
+    elif len(digits) == 12 and digits.startswith("52"):
+        digits = digits[2:]
+    if len(digits) != 10 or not digits.isdigit():
+        raise ValidationError(
+            "El celular para cobro Push CoDi debe tener exactamente 10 dígitos en México"
+        )
+    return digits
 
 
 @dataclass(frozen=True)
@@ -115,6 +130,89 @@ class PeyQrIssuer:
                 status="issued",
                 provider_qr_id=qr_id,
                 provider_qr_string=qr_string,
+            )
+
+        if 400 <= response.status_code < 500 and response.status_code != 408:
+            return PeyIssueResult(
+                status="failed_pre_send",
+                error_code=f"http_{response.status_code}",
+            )
+
+        return PeyIssueResult(
+            status="outcome_unknown",
+            error_code=f"http_{response.status_code}",
+        )
+
+    def create_push_notification(
+        self,
+        *,
+        amount_cents: int,
+        payer_phone: str,
+        order_reference: str,
+        expiration_seconds: int,
+        bank_account_id: str,
+        opaque_metadata_ref: str,
+    ) -> PeyIssueResult:
+        """Send CoDi Push notification directly to payer's bank app (POST /codi/pn)."""
+        if not bank_account_id.strip():
+            raise ValidationError("bank_account_id is required for Pey CoDi Push issuance")
+        clean_phone = validate_mx_payer_phone(payer_phone)
+
+        amount_dec = cents_to_mxn_decimal(amount_cents)
+        wire_amount: object = (
+            float(amount_dec) if self._config.environment == "production" else str(amount_dec)
+        )
+        payload: dict[str, object] = {
+            "amount": wire_amount,
+            "phoneNumber": clean_phone,
+            "concept": build_safe_concept(order_reference),
+            "expiration": expiration_seconds,
+            "metadata": {"tavi_attempt_ref": opaque_metadata_ref},
+        }
+        if bank_account_id != "default":
+            payload["bankAccountId"] = bank_account_id
+        headers = {
+            "Authorization": f"Bearer {self._config.api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        timeout = httpx.Timeout(
+            connect=self._config.connect_timeout_seconds,
+            read=self._config.read_timeout_seconds,
+            write=self._config.connect_timeout_seconds,
+            pool=self._config.connect_timeout_seconds,
+        )
+
+        with httpx.Client(
+            base_url=self._config.base_url,
+            timeout=timeout,
+            transport=self._transport,
+        ) as client:
+            try:
+                response = client.post("/codi/pn", json=payload, headers=headers)
+            except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+                return PeyIssueResult(
+                    status="outcome_unknown",
+                    error_code=type(exc).__name__,
+                )
+
+        if response.status_code in {200, 201}:
+            try:
+                body = response.json()
+            except ValueError:
+                return PeyIssueResult(status="outcome_unknown", error_code="invalid_json_201")
+            if not isinstance(body, dict):
+                return PeyIssueResult(status="outcome_unknown", error_code="non_object_201")
+            raw_pn_id = (
+                body.get("id") or body.get("codiPnId") or body.get("pushNotificationId")
+            )
+            if not isinstance(raw_pn_id, str) or not raw_pn_id.strip():
+                return PeyIssueResult(status="outcome_unknown", error_code="missing_pn_id")
+            pn_id = raw_pn_id.strip()
+            return PeyIssueResult(
+                status="issued",
+                provider_qr_id=pn_id,
+                provider_qr_string=f"CODI_PUSH_SENT:{pn_id}",
             )
 
         if 400 <= response.status_code < 500 and response.status_code != 408:

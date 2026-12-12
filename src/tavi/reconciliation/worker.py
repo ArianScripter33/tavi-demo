@@ -19,6 +19,7 @@ from tavi.pey.transactions import PeyTransactionClient, parse_and_verify_transac
 _LOGGER = logging.getLogger(__name__)
 WebhookIngestOutcome = Literal["persisted", "idempotent_duplicate", "conflict"]
 EXPECTED_QR_PAYMENT_EVENT_TYPE = "codi.qr.payment_received"
+EXPECTED_PN_PAYMENT_EVENT_TYPE = "codi.pn.payment_received"
 EXPECTED_BANK_ACCOUNT_UPDATED_EVENT_TYPE = "bank_account.updated"
 _VALID_CODI_ACCOUNT_STATUSES: frozenset[str] = frozenset(
     {"PENDING", "PROCESSING", "ACTIVE", "ERROR"}
@@ -177,15 +178,23 @@ class ReconciliationWorker:
                 processed += self._process_bank_account_updated(inbox_id, attempt, payload)
                 continue
 
-            if event_type != EXPECTED_QR_PAYMENT_EVENT_TYPE:
+            if event_type not in {
+                EXPECTED_QR_PAYMENT_EVENT_TYPE,
+                EXPECTED_PN_PAYMENT_EVENT_TYPE,
+            }:
                 processed += self._mark_inbox_rejected(
                     inbox_id, attempt, f"unsupported_event_type:{event_type}"
                 )
                 continue
 
             tx_id = str(payload.get("transactionId", "")).strip()
-            qr_id = str(payload.get("codiQrId", "")).strip()
-            if not tx_id or not qr_id:
+            qr_id = str(
+                payload.get("codiQrId")
+                or payload.get("codiPnId")
+                or payload.get("pushNotificationId")
+                or ""
+            ).strip()
+            if not tx_id or (event_type == EXPECTED_QR_PAYMENT_EVENT_TYPE and not qr_id):
                 processed += self._mark_inbox_rejected(inbox_id, attempt, "missing_correlation_ids")
                 continue
 
@@ -212,6 +221,12 @@ class ReconciliationWorker:
                 processed += self._mark_inbox_rejected(
                     inbox_id, attempt, f"provider_validation_error:{exc}"
                 )
+                continue
+
+            if not qr_id:
+                qr_id = str(tx_raw.get("payableId", "")).strip()
+            if not qr_id:
+                processed += self._mark_inbox_rejected(inbox_id, attempt, "missing_correlation_ids")
                 continue
 
             if (

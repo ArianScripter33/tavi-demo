@@ -93,7 +93,7 @@ def parse_and_verify_transaction(
         return False, "status_not_paid", fact
     if payment_method != "CODI":
         return False, "payment_method_not_codi", fact
-    if payable_type != "API_CODI_QR":
+    if payable_type not in {"API_CODI_QR", "API_CODI_PN", "CODI_PN"}:
         return False, "payable_type_not_api_codi_qr", fact
     if payable_id != expected_qr_id:
         return False, "payable_id_mismatch", fact

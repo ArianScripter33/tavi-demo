@@ -40,7 +40,17 @@ Al cruzar el costo real con IVA de links/terminales frente al costo de mensajer�
 
 ---
 
-## 3. Verificación reproducible del software
+## 3. Por qué WhatsApp-First + MCP (y no una PWA ni app descargable)
+
+La investigación empírica de 2025–2026 confirma que WhatsApp es el canal de entrada definitivo para la base micropyme mexicana, con dos matices arquitectónicos decisivos:
+
+1. **Por qué una PWA o app descargable pierde en adquisición:** el **97.3%** de los 104.9M de internautas en México usa smartphone y **90.6%** utiliza mensajería instantánea como actividad principal (INEGI ENDUTIH 2025), mientras solo **25.4%** de los negocios usa computadora (CE 2024), apenas **1.3%** de los 296,918 salones tiene sitio web (DENUE 05/2026) y la retención Día 1 global en apps financieras cayó a **12.5%** (Adjust 2025). Abrir un chat (`wa.link`) y operar citas, pedidos y saldos hablando normal elimina la barrera de descarga y configuración.
+2. **Web móvil instantánea reservada a 2 tarjetas de seguridad (3 segundos, sin instalar nada):** la web móvil se limita a `/approve/{id}` (aprobación humana en 1 toque con CSRF para emitir QR o Push CoDi, evitando que un agente mueva dinero solo) y `/onboarding-codi` (captura segura de CLABE sin pasar por el chat).
+3. **WhatsApp como embudo + MCP como foso interoperable:** bajo las tarifas de Meta vigentes desde octubre 2026 (`MXN 0.1565` por mensaje tras 1,000 gratis), el canal WhatsApp es altamente rentable en la **Zona Dulce (`MXN 350–6,000`, relación ahorro/costo modelada `10x–31x`)**, mientras el servidor **MCP** garantiza que el negocio del usuario viaja con él hacia Claude, ChatGPT, Muse o el asistente que domine en 2027, sin exigir hoy una suscripción externa pagada (a diferencia de implementaciones contables como Alegra MCP).
+
+---
+
+## 4. Verificación reproducible del software
 
 Toda decisión anterior se comprueba directamente en este repositorio y en la demo pública:
 

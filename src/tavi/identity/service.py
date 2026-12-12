@@ -615,6 +615,120 @@ class IdentityService:
                 for r in rows
             ]
 
+    def list_shop_members(self, *, actor: ActorContext) -> list[dict[str, Any]]:
+        """List shop members (owner and helpers/kitchen) for the owner's shop."""
+        with transaction(self._dsn) as conn:
+            verified_role = self.verify_actor_readonly(conn, actor)
+            if verified_role != "owner":
+                raise ForbiddenError("Only active owners can list shop members")
+            rows = conn.execute(
+                """
+                SELECT m.person_id, p.display_name, m.role, m.status
+                FROM memberships m
+                JOIN persons p ON p.id = m.person_id
+                WHERE m.shop_id = %s
+                ORDER BY CASE WHEN m.role = 'owner' THEN 0 ELSE 1 END, p.display_name ASC
+                LIMIT 100
+                """,
+                (actor.shop_id,),
+            ).fetchall()
+            return [
+                {
+                    "person_id": str(r["person_id"]),
+                    "display_name": str(r["display_name"]),
+                    "role": str(r["role"]),
+                    "status": str(r["status"]),
+                }
+                for r in rows
+            ]
+
+    def create_helper_member(
+        self,
+        *,
+        actor: ActorContext,
+        display_name: str,
+        assign_order_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Onboard a read-only helper/crew member (role='kitchen') and issue a one-time code."""
+        self._require_admin_scope(actor)
+        clean_name = display_name.strip()
+        if len(clean_name) < 2 or len(clean_name) > 80:
+            raise ValidationError("El nombre del ayudante debe tener entre 2 y 80 caracteres")
+
+        person_id = f"hlp_{uuid.uuid4().hex[:14]}"
+        membership_id = f"mem_{uuid.uuid4().hex[:16]}"
+        assigned_ref: str | None = None
+
+        with transaction(self._dsn) as conn:
+            verified_role = self.lock_and_verify_actor(conn, actor)
+            if verified_role != "owner":
+                raise ForbiddenError("Only active owners can onboard helpers")
+
+            conn.execute(
+                """
+                INSERT INTO persons (id, external_issuer, external_sub, display_name)
+                VALUES (%s, %s, %s, %s)
+                """,
+                (person_id, "https://tavi.local/helpers", f"helper-{person_id}", clean_name),
+            )
+            conn.execute(
+                """
+                INSERT INTO memberships (id, shop_id, person_id, role, status)
+                VALUES (%s, %s, %s, 'kitchen', 'active')
+                """,
+                (membership_id, actor.shop_id, person_id),
+            )
+            if assign_order_id and assign_order_id.strip():
+                ord_row = conn.execute(
+                    """
+                    SELECT id, reference FROM orders
+                    WHERE id = %s AND shop_id = %s
+                    """,
+                    (assign_order_id.strip(), actor.shop_id),
+                ).fetchone()
+                if ord_row is None:
+                    raise NotFoundError("Order to assign was not found in this shop")
+                conn.execute(
+                    """
+                    INSERT INTO order_assignments (shop_id, order_id, person_id)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT DO NOTHING
+                    """,
+                    (actor.shop_id, str(ord_row["id"]), person_id),
+                )
+                assigned_ref = str(ord_row["reference"])
+
+            conn.execute(
+                """
+                INSERT INTO audit_log (
+                    shop_id, actor_person_id, action, resource_type, resource_id, details_json
+                )
+                VALUES (%s, %s, 'helper_onboarded', 'person', %s, %s)
+                """,
+                (
+                    actor.shop_id,
+                    actor.person_id,
+                    person_id,
+                    Jsonb({"role": "kitchen", "assigned_reference": assigned_ref}),
+                ),
+            )
+
+        client_grant_id, _ = self.grant_client(
+            shop_id=actor.shop_id,
+            person_id=person_id,
+            client_name=f"equipo-{clean_name[:28]}",
+            scopes=["orders:read"],
+        )
+        access_code = self.issue_pilot_access_code(shop_id=actor.shop_id, person_id=person_id)
+        return {
+            "person_id": person_id,
+            "display_name": clean_name,
+            "role": "kitchen",
+            "assigned_reference": assigned_ref,
+            "client_grant_id": client_grant_id,
+            "access_code": access_code,
+        }
+
     def revoke_client(self, *, actor: ActorContext, client_id: str) -> None:
         self._require_admin_scope(actor)
         with transaction(self._dsn) as conn:

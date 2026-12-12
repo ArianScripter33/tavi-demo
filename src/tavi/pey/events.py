@@ -17,6 +17,8 @@ _ALLOWED_WEBHOOK_FIELDS: frozenset[str] = frozenset(
         "type",
         "id",
         "codiQrId",
+        "codiPnId",
+        "pushNotificationId",
         "transactionId",
         "apiKeyId",
         "bankAccountId",

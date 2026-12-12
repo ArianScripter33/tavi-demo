@@ -66,35 +66,90 @@ class WhatsAppChannelService:
         self._chat_agent = chat_agent
         # In-memory 24h customer-service-window reply targets (zero raw phones in PostgreSQL).
         self._recent_owner_wa_ids: dict[str, str] = {}
+        self._recent_helper_wa_ids: dict[tuple[str, str], str] = {}
 
     def register_owner_notify_target(self, *, shop_id: str, wa_id: str) -> None:
         """Record an active 24h WhatsApp reply target in memory (never persisted to DB)."""
         self._recent_owner_wa_ids[shop_id] = wa_id
 
+    def register_helper_notify_target(
+        self,
+        *,
+        shop_id: str,
+        person_id: str,
+        wa_id: str,
+    ) -> None:
+        """Record an active 24h helper WhatsApp target in memory (never persisted to DB)."""
+        self._recent_helper_wa_ids[(shop_id, person_id)] = wa_id
+
+    def _assigned_helper_person_ids(self, *, shop_id: str, order_id: str) -> list[str]:
+        conn = open_connection(self._dsn)
+        try:
+            rows = conn.execute(
+                """
+                SELECT oa.person_id
+                FROM order_assignments oa
+                JOIN memberships m
+                  ON m.shop_id = oa.shop_id AND m.person_id = oa.person_id
+                WHERE oa.shop_id = %s
+                  AND oa.order_id = %s
+                  AND m.role = 'kitchen'
+                  AND m.status = 'active'
+                ORDER BY oa.person_id
+                """,
+                (shop_id, order_id),
+            ).fetchall()
+        finally:
+            conn.close()
+        return [str(r["person_id"]) for r in rows]
+
     def notify_payment_applied(self, notice: PaymentAppliedNotice) -> bool:
-        """Send proactive WhatsApp confirmation after Pey payment commits in PostgreSQL."""
-        target_wa_id = self._recent_owner_wa_ids.get(notice.shop_id)
-        if not target_wa_id:
-            return False
-        paid_mxn = cents_to_mxn_decimal(notice.amount_cents)
-        remaining_cents = max(0, notice.total_cents - notice.deposit_applied_cents)
-        remaining_mxn = cents_to_mxn_decimal(remaining_cents)
-        alias_part = f" · {notice.customer_alias}" if notice.customer_alias else ""
-        balance_line = (
-            "Pedido liquidado al 100%."
-            if remaining_cents == 0
-            else f"Saldo restante contra entrega: MXN {remaining_mxn}."
-        )
-        body = (
-            "Abono CoDi verificado por Pey\n"
-            f"• Pedido: {notice.reference}{alias_part} — {notice.product}\n"
-            f"• Recibido: MXN {paid_mxn}\n"
-            f"• Estado: Listo para preparar. {balance_line}\n\n"
-            f"Tu equipo ya lo ve liberado en {self._public_base_url}/cocina. "
-            "Los demás pedidos del mismo monto siguen pendientes hasta recibir su propio abono."
-        )
-        result = self._client.send_text(to_wa_id=target_wa_id, body=body)
-        return result.ok
+        """Send proactive WhatsApp alerts after Pey payment commits (owner + isolated helper)."""
+        delivered = False
+        owner_wa_id = self._recent_owner_wa_ids.get(notice.shop_id)
+        if owner_wa_id:
+            paid_mxn = cents_to_mxn_decimal(notice.amount_cents)
+            remaining_cents = max(0, notice.total_cents - notice.deposit_applied_cents)
+            remaining_mxn = cents_to_mxn_decimal(remaining_cents)
+            alias_part = f" · {notice.customer_alias}" if notice.customer_alias else ""
+            balance_line = (
+                "Pedido liquidado al 100%."
+                if remaining_cents == 0
+                else f"Saldo restante contra entrega: MXN {remaining_mxn}."
+            )
+            body = (
+                "Abono CoDi verificado por Pey\n"
+                f"• Pedido: {notice.reference}{alias_part} — {notice.product}\n"
+                f"• Recibido: MXN {paid_mxn}\n"
+                f"• Estado: Listo para preparar. {balance_line}\n\n"
+                f"Tu equipo ya lo ve liberado en {self._public_base_url}/cocina. "
+                "Los demás pedidos del mismo monto siguen pendientes hasta recibir su propio abono."
+            )
+            result = self._client.send_text(to_wa_id=owner_wa_id, body=body)
+            delivered = delivered or result.ok
+
+        # Strictly closed operational projection for assigned helpers (ZERO alias/amounts/bank).
+        if notice.ready_to_prepare and self._recent_helper_wa_ids:
+            helper_body = (
+                "Luz verde operativa de TAVI\n"
+                f"• Folio: {notice.reference}\n"
+                f"• Servicio/Pedido: {notice.product}\n"
+                "• Estado: Listo para preparar (anticipo verificado por Pey).\n"
+                f"Consulta tus asignaciones en {self._public_base_url}/cocina."
+            )
+            sent_targets: set[str] = set()
+            for person_id in self._assigned_helper_person_ids(
+                shop_id=notice.shop_id,
+                order_id=notice.order_id,
+            ):
+                helper_wa_id = self._recent_helper_wa_ids.get((notice.shop_id, person_id))
+                if not helper_wa_id or helper_wa_id == owner_wa_id or helper_wa_id in sent_targets:
+                    continue
+                helper_res = self._client.send_text(to_wa_id=helper_wa_id, body=helper_body)
+                sent_targets.add(helper_wa_id)
+                delivered = delivered or helper_res.ok
+
+        return delivered
 
     @property
     def verify_token(self) -> str:
@@ -368,6 +423,8 @@ class WhatsAppChannelService:
     def _handle_linked(self, msg: InboundWhatsAppMessage, actor: ActorContext) -> None:
         if actor.role == "owner":
             self._recent_owner_wa_ids[actor.shop_id] = msg.from_wa_id
+        elif actor.role == "kitchen":
+            self._recent_helper_wa_ids[(actor.shop_id, actor.person_id)] = msg.from_wa_id
         raw_text = msg.text.strip()
         lower = raw_text.lower()
         btn = msg.interactive_id

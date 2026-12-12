@@ -11,6 +11,7 @@ class IssuancePort(Protocol):
         *,
         actor: ActorContext,
         payment_request_id: str,
+        payer_phone: str | None = None,
     ) -> IssuanceAttemptRecord: ...
 
 

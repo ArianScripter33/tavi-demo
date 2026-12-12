@@ -240,26 +240,62 @@ def build_approve_router(
 
         if isinstance(existing_qr_id, str) and isinstance(existing_qr_string, str):
             is_ready = bool(summary.get("ready_to_prepare"))
-            qr_uri = render_qr_data_uri(existing_qr_string)
+            is_push = existing_qr_string.startswith("CODI_PUSH_SENT:")
             status_pill = (
                 "<span class='tavi-pill tavi-pill-verified'>"
                 "Anticipo confirmado · Listo para preparar</span>"
                 if is_ready
                 else "<span class='tavi-pill tavi-pill-pending'>Esperando anticipo</span>"
             )
-            status_note = (
-                "<p class='tavi-m0'><strong>¡Pago verificado por Pey!</strong> Este pedido ya "
-                "está listo para preparar en Vista Cocina.</p>"
-                if is_ready
-                else (
-                    "<p class='tavi-m0'><strong>Ahora sí ya puedes compartir este código QR "
-                    "con tu cliente.</strong> Cuando el banco confirme el abono, TAVI "
-                    "actualizará tu chat y Vista Cocina automáticamente.</p>"
+            if is_push:
+                status_note = (
+                    "<p class='tavi-m0'><strong>¡Pago Push CoDi verificado por Pey!</strong> "
+                    "Este pedido ya está listo para preparar en Vista Cocina.</p>"
+                    if is_ready
+                    else (
+                        "<p class='tavi-m0'><strong>Notificación Push CoDi enviada directo al "
+                        "banco de tu cliente.</strong> Sin escanear QR ni guardar su celular en "
+                        "TAVI. Cuando confirme en su app bancaria, actualizaremos tu chat y a tu "
+                        "equipo automáticamente.</p>"
+                    )
                 )
-            )
+                media_box = (
+                    "<div class='tavi-qr-box'>"
+                    f"{status_pill}"
+                    f"{status_note}"
+                    f"<p class='tavi-note'>Notificación Push emitida: "
+                    f"<code>{html.escape(existing_qr_id)}</code></p>"
+                    "</div>"
+                )
+                page_h1 = "Notificación Push CoDi enviada"
+                page_title = "TAVI · Push CoDi enviado"
+            else:
+                qr_uri = render_qr_data_uri(existing_qr_string)
+                status_note = (
+                    "<p class='tavi-m0'><strong>¡Pago verificado por Pey!</strong> Este pedido "
+                    "ya está listo para preparar en Vista Cocina.</p>"
+                    if is_ready
+                    else (
+                        "<p class='tavi-m0'><strong>Ahora sí ya puedes compartir este código QR "
+                        "con tu cliente.</strong> Cuando el banco confirme el abono, TAVI "
+                        "actualizará tu chat y Vista Cocina automáticamente.</p>"
+                    )
+                )
+                media_box = (
+                    "<div class='tavi-qr-box'>"
+                    f"<img src='{qr_uri}' alt='Código QR CoDi' width='240' height='240'/>"
+                    f"{status_pill}"
+                    f"{status_note}"
+                    f"{_codi_scan_instruction_html()}"
+                    f"<p class='tavi-note'>QR emitido: "
+                    f"<code>{html.escape(existing_qr_id)}</code></p>"
+                    "</div>"
+                )
+                page_h1 = "QR CoDi emitido"
+                page_title = "TAVI · QR CoDi emitido"
             content = (
                 "<section class='tavi-card tavi-stack'>"
-                "<h1 class='tavi-title'>QR CoDi emitido</h1>"
+                f"<h1 class='tavi-title'>{page_h1}</h1>"
                 "<dl class='tavi-kv'>"
                 "<dt>Pedido</dt>"
                 f"<dd><strong>{html.escape(str(summary['reference']))}</strong> · "
@@ -270,14 +306,7 @@ def build_approve_router(
                 f"<dd class='tavi-amount'>{html.escape(str(summary['masked_destination']))}</dd>"
                 "</dl>"
                 "</section>"
-                "<div class='tavi-qr-box'>"
-                f"<img src='{qr_uri}' alt='Código QR CoDi' width='240' height='240'/>"
-                f"{status_pill}"
-                f"{status_note}"
-                f"{_codi_scan_instruction_html()}"
-                f"<p class='tavi-note'>QR emitido: "
-                f"<code>{html.escape(existing_qr_id)}</code></p>"
-                "</div>"
+                f"{media_box}"
                 "<div class='tavi-btn-row'>"
                 f"<a class='tavi-btn tavi-btn-primary' "
                 f"href='/chat?approved_req={escaped_req_id}'>← Volver al chat de TAVI</a>"
@@ -287,7 +316,7 @@ def build_approve_router(
                 "</div>"
             )
             body = render_page(
-                title="TAVI · QR CoDi emitido",
+                title=page_title,
                 body_html=content,
                 header_right_html=(
                     f"<a class='tavi-nav-link' href='/chat?approved_req={escaped_req_id}'>"
@@ -314,8 +343,23 @@ def build_approve_router(
             "</dl>"
             f"<form method='post' action='/approve/{escaped_req_id}'>"
             f"<input type='hidden' name='csrf_token' value='{html.escape(csrf_token or '')}'/>"
+            "<input type='hidden' name='delivery_mode' value='qr'/>"
             f"<button class='tavi-btn tavi-btn-primary' type='submit'>"
             f"{ICON_QR} Aprobar emisión de QR</button>"
+            "</form>"
+            "<hr class='tavi-divider'/>"
+            f"<form class='tavi-stack' method='post' action='/approve/{escaped_req_id}'>"
+            f"<input type='hidden' name='csrf_token' value='{html.escape(csrf_token or '')}'/>"
+            "<input type='hidden' name='delivery_mode' value='push'/>"
+            "<label class='tavi-field'>"
+            "<strong>O enviar cobro Push CoDi directo al celular (sin escanear QR)</strong>"
+            "<input class='tavi-input tavi-amount' name='payer_phone' inputmode='numeric' "
+            "maxlength='14' placeholder='5512345678' required/>"
+            "</label>"
+            "<button class='tavi-btn tavi-btn-outline' type='submit'>"
+            "Aprobar y enviar Push CoDi al celular</button>"
+            "<p class='tavi-note tavi-m0'>Ideal cuando tu clienta paga desde su mismo celular: "
+            "el número de 10 dígitos se envía directo a Pey/Banxico y nunca se guarda en TAVI.</p>"
             "</form>"
             "<a class='tavi-btn tavi-btn-outline' href='/chat'>← Cancelar y volver al chat</a>"
             "<p class='tavi-note'>TAVI nunca retiene dinero. Tu cliente autorizará el pago "
@@ -339,6 +383,8 @@ def build_approve_router(
         request: Request,
         request_id: str,
         csrf_token: str = Form(default=""),
+        delivery_mode: str = Form(default="qr"),
+        payer_phone: str = Form(default=""),
     ) -> HTMLResponse:
         actor, _ = authenticate_bearer_or_web(
             request,
@@ -348,23 +394,42 @@ def build_approve_router(
             form_csrf_token=csrf_token,
         )
         escaped_req_id = html.escape(request_id, quote=True)
+        use_push = delivery_mode.strip().lower() == "push"
         if issuance is not None:
-            attempt = issuance.approve_and_issue(actor=actor, payment_request_id=request_id)
+            attempt = issuance.approve_and_issue(
+                actor=actor,
+                payment_request_id=request_id,
+                payer_phone=payer_phone if use_push else None,
+            )
             amount_mxn = cents_to_mxn_decimal(attempt.amount_cents)
             if attempt.provider_qr_id and attempt.provider_qr_string:
-                qr_uri = render_qr_data_uri(attempt.provider_qr_string)
-                qr_info = (
-                    "<div class='tavi-qr-box'>"
-                    f"<img src='{qr_uri}' alt='Código QR CoDi' width='240' height='240'/>"
-                    "<span class='tavi-pill tavi-pill-pending'>Esperando anticipo</span>"
-                    "<p class='tavi-m0'><strong>Ahora sí ya puedes compartir este código QR con "
-                    "tu cliente.</strong> Cuando el banco confirme el abono, TAVI avisará en tu "
-                    "chat y actualizará cocina.</p>"
-                    f"{_codi_scan_instruction_html()}"
-                    f"<p class='tavi-note'>QR emitido: "
-                    f"<code>{html.escape(attempt.provider_qr_id)}</code></p>"
-                    "</div>"
-                )
+                if attempt.provider_qr_string.startswith("CODI_PUSH_SENT:"):
+                    qr_info = (
+                        "<div class='tavi-qr-box'>"
+                        "<span class='tavi-pill tavi-pill-pending'>"
+                        "Notificación Push CoDi enviada</span>"
+                        "<p class='tavi-m0'><strong>Listo: el cobro Push CoDi ya llegó al "
+                        "banco de tu cliente.</strong> Sin escanear QR y sin almacenar su "
+                        "teléfono en TAVI. En cuanto confirme en su app bancaria, avisaremos "
+                        "automáticamente en tu chat y a tu equipo.</p>"
+                        f"<p class='tavi-note'>Push emitido: "
+                        f"<code>{html.escape(attempt.provider_qr_id)}</code></p>"
+                        "</div>"
+                    )
+                else:
+                    qr_uri = render_qr_data_uri(attempt.provider_qr_string)
+                    qr_info = (
+                        "<div class='tavi-qr-box'>"
+                        f"<img src='{qr_uri}' alt='Código QR CoDi' width='240' height='240'/>"
+                        "<span class='tavi-pill tavi-pill-pending'>Esperando anticipo</span>"
+                        "<p class='tavi-m0'><strong>Ahora sí ya puedes compartir este código QR "
+                        "con tu cliente.</strong> Cuando el banco confirme el abono, TAVI avisará "
+                        "en tu chat y actualizará cocina.</p>"
+                        f"{_codi_scan_instruction_html()}"
+                        f"<p class='tavi-note'>QR emitido: "
+                        f"<code>{html.escape(attempt.provider_qr_id)}</code></p>"
+                        "</div>"
+                    )
             else:
                 qr_info = (
                     "<div class='tavi-card'>"

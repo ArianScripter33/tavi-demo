@@ -239,8 +239,13 @@ class IssuanceService:
             )
             return _row_to_attempt(inserted)
 
-    def execute_issuance(self, *, attempt_id: str) -> IssuanceAttemptRecord:
-        """Atomically mark reserved -> in_flight before POST /codi/qr; blocks blind retries."""
+    def execute_issuance(
+        self,
+        *,
+        attempt_id: str,
+        payer_phone: str | None = None,
+    ) -> IssuanceAttemptRecord:
+        """Atomically mark reserved -> in_flight before Pey POST (/codi/qr or /codi/pn)."""
         with transaction(self._dsn) as conn:
             row = conn.execute(
                 """
@@ -280,14 +285,25 @@ class IssuanceService:
             )
 
         # Network I/O strictly outside the database transaction.
+        # Payer phone (for CoDi Push) is ephemeral in memory and NEVER persisted.
         try:
-            result = self._issuer.create_qr(
-                amount_cents=attempt.amount_cents,
-                order_reference=order_reference,
-                expiration_seconds=attempt.expiration_seconds,
-                bank_account_id=attempt.bank_account_id,
-                opaque_metadata_ref=attempt.opaque_metadata_ref,
-            )
+            if payer_phone is not None:
+                result = self._issuer.create_push_notification(
+                    amount_cents=attempt.amount_cents,
+                    payer_phone=payer_phone,
+                    order_reference=order_reference,
+                    expiration_seconds=attempt.expiration_seconds,
+                    bank_account_id=attempt.bank_account_id,
+                    opaque_metadata_ref=attempt.opaque_metadata_ref,
+                )
+            else:
+                result = self._issuer.create_qr(
+                    amount_cents=attempt.amount_cents,
+                    order_reference=order_reference,
+                    expiration_seconds=attempt.expiration_seconds,
+                    bank_account_id=attempt.bank_account_id,
+                    opaque_metadata_ref=attempt.opaque_metadata_ref,
+                )
         except ValidationError as exc:
             with transaction(self._dsn) as conn:
                 conn.execute(
@@ -362,8 +378,9 @@ class IssuanceService:
         *,
         actor: ActorContext,
         payment_request_id: str,
+        payer_phone: str | None = None,
     ) -> IssuanceAttemptRecord:
         attempt = self.approve_and_reserve(actor=actor, payment_request_id=payment_request_id)
         if attempt.status == "issued":
             return attempt
-        return self.execute_issuance(attempt_id=attempt.id)
+        return self.execute_issuance(attempt_id=attempt.id, payer_phone=payer_phone)

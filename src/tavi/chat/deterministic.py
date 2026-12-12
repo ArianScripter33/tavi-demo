@@ -38,6 +38,9 @@ _ISO_DATE_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
 _ONBOARDING_RE = re.compile(
     r"\b(?:clabe|activar\s+codi|dar\s+de\s+alta|vincular\s+banco|banxico|cuenta\s+bancaria)\b"
 )
+_QUINCENA_RE = re.compile(
+    r"\b(?:quincena|qui[eé]n\s+me\s+debe|me\s+deben?|deudor(?:es|as)?|recordatorio|fiado)\b"
+)
 
 
 def extract_delivery_date(message: str) -> str | None:
@@ -111,6 +114,30 @@ def summarize_orders_metrics(order_list: list[dict[str, Any]]) -> dict[str, Any]
         }
         for alias, vals in sorted(customer_acc.items())
     }
+    unpaid_deposit_orders = [
+        {
+            "reference": str(o["reference"]),
+            "customer_alias": str(o.get("customer_alias", "")) or "Cliente",
+            "product": str(o["product"]),
+            "deposit_mxn": f"MXN {cents_to_mxn_decimal(int(o['deposit_cents']))}",
+            "delivery_date": o.get("delivery_date"),
+        }
+        for o in order_list
+        if not bool(o.get("ready_to_prepare"))
+    ]
+    pending_balances = [
+        {
+            "customer_alias": alias,
+            "pending_balance_mxn": f"MXN {cents_to_mxn_decimal(vals['pending_balance_cents'])}",
+            "orders_count": vals["orders_count"],
+        }
+        for alias, vals in sorted(
+            customer_acc.items(),
+            key=lambda kv: (-kv[1]["pending_balance_cents"], kv[0]),
+        )
+        if vals["pending_balance_cents"] > 0
+    ]
+    estimated_link_savings_cents = (total_applied_cents * 5) // 100
     return {
         "total_orders": len(order_list),
         "ready_count": ready_count,
@@ -118,6 +145,9 @@ def summarize_orders_metrics(order_list: list[dict[str, Any]]) -> dict[str, Any]
         "in_review_count": in_review_count,
         "total_deposits_applied_mxn": f"MXN {cents_to_mxn_decimal(total_applied_cents)}",
         "total_pending_balance_mxn": f"MXN {cents_to_mxn_decimal(total_pending_balance_cents)}",
+        "estimated_link_savings_mxn": f"MXN {cents_to_mxn_decimal(estimated_link_savings_cents)}",
+        "unpaid_deposit_orders": unpaid_deposit_orders,
+        "pending_balances": pending_balances,
         "by_customer": by_customer,
     }
 
@@ -644,6 +674,39 @@ class DeterministicChatAgent:
                 "message": "Registrar nuevo pedido",
             }
         )
+
+        if act == "quincena" or _QUINCENA_RE.search(lower):
+            metrics = summarize_orders_metrics(order_list)
+            debtors: list[dict[str, Any]] = metrics["pending_balances"]
+            if not debtors:
+                return {
+                    "mcp_trace": "MCP · list_orders → Memoria operativa accionable",
+                    "text": (
+                        "Cuentas al corriente: no tienes saldos pendientes por cobrar en este "
+                        f"momento. Anticipos aplicados: {metrics['total_deposits_applied_mxn']}."
+                    ),
+                    "orders": [format_chat_order(o) for o in order_list],
+                    "kitchen_orders": kitchen,
+                }
+            debtors_str = ", ".join(
+                f"{d['customer_alias']} ({d['pending_balance_mxn']})" for d in debtors[:5]
+            )
+            top = debtors[0]
+            draft_msg = (
+                f"«Hola {top['customer_alias']}, te comparto tu resumen de TAVI: "
+                f"queda pendiente {top['pending_balance_mxn']}. Cuando me indiques te mando "
+                "tu cobro CoDi sin comisión.»"
+            )
+            return {
+                "mcp_trace": f"MCP · list_orders → {len(debtors)} clientes con saldo pendiente",
+                "text": (
+                    f"Saldos pendientes hoy ({metrics['total_pending_balance_mxn']} en total): "
+                    f"{debtors_str}. Borrador opcional para reenviar (TAVI nunca envía "
+                    f"recordatorios sin tu confirmación): {draft_msg}"
+                ),
+                "orders": [format_chat_order(o) for o in order_list],
+                "kitchen_orders": kitchen,
+            }
 
         if act == "balances" or _BALANCE_RE.search(lower) or requested_date:
             date_part = f" para {requested_date}" if requested_date else ""

@@ -101,6 +101,7 @@ tests/contracts/test_money_and_schemas_contract.py
 tests/contracts/test_network_isolation.py
 tests/issue/test_issue_slice2.py
 tests/journeys/test_chat_agent_stories.py
+tests/journeys/test_dr14_features.py
 tests/journeys/test_five_user_stories_e2e.py
 tests/journeys/test_journeys_slice4.py
 tests/journeys/test_onboarding_day_one.py

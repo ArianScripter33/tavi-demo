@@ -67,6 +67,7 @@ _PUBLIC_MCP_TOOLS: list[str] = [
 _PANEL_MESSAGES: dict[str, str] = {
     "order_created": "Pedido registrado en PostgreSQL.",
     "client_revoked": "Cliente revocado de inmediato.",
+    "member_offboarded": "Ayudante dado de baja y sesiones revocadas de inmediato.",
 }
 
 _PANEL_ERRORS: dict[str, str] = {
@@ -74,6 +75,8 @@ _PANEL_ERRORS: dict[str, str] = {
     "duplicate_order": "Ya existe un pedido con esa referencia en este comercio.",
     "request_failed": "No se pudo preparar la solicitud de cobro para este pedido.",
     "client_not_found": "No se encontró el cliente indicado en este comercio.",
+    "invalid_helper": "Indica un nombre válido para el ayudante (2 a 80 caracteres).",
+    "member_not_found": "No se encontró el miembro indicado en este comercio.",
 }
 
 _ONBOARDING_MESSAGES: dict[str, str] = {
@@ -815,6 +818,7 @@ def build_kitchen_and_landing_router(
         escaped_csrf = html.escape(csrf_val, quote=True)
         order_list = orders.list_orders(actor=actor, limit=50, offset=0)
         clients = identity.list_shop_clients(actor=actor)
+        members = identity.list_shop_members(actor=actor)
 
         banner_html = ""
         notice = _PANEL_MESSAGES.get(msg.strip())
@@ -948,6 +952,65 @@ def build_kitchen_and_landing_router(
             "</section>"
         )
 
+        helper_rows: list[str] = []
+        for m in members:
+            if m["role"] == "owner":
+                continue
+            mid = str(m["person_id"])
+            m_status = str(m["status"])
+            offboard_html = ""
+            if m_status == "active":
+                encoded_mid = html.escape(quote(mid, safe=""), quote=True)
+                offboard_html = (
+                    f"<form class='tavi-inline-form' method='post' "
+                    f"action='/panel/members/{encoded_mid}/offboard'>"
+                    f"<input type='hidden' name='csrf_token' value='{escaped_csrf}'/>"
+                    "<button class='tavi-btn tavi-btn-danger tavi-btn-sm' type='submit'>"
+                    "Dar de baja</button>"
+                    "</form>"
+                )
+            helper_rows.append(
+                "<li class='tavi-list-item'>"
+                "<div class='tavi-row-between'>"
+                f"<strong>{html.escape(str(m['display_name']))}</strong>"
+                f"<span class='tavi-pill tavi-pill-pending'>Rol: Cocina / Equipo · "
+                f"{html.escape(m_status)}</span>"
+                "</div>"
+                "<span>Solo ve pedidos asignados y estado verificado (cero datos bancarios)."
+                "</span>"
+                f"{offboard_html}"
+                "</li>"
+            )
+
+        assign_options = ["<option value=''>Sin asignar pedido inicial</option>"]
+        for o in order_list:
+            assign_options.append(
+                f"<option value='{html.escape(str(o['order_id']), quote=True)}'>"
+                f"{html.escape(str(o['reference']))} · {html.escape(str(o['product']))}</option>"
+            )
+
+        helper_form_html = (
+            "<section class='tavi-card tavi-stack'>"
+            "<h2 class='tavi-h2 tavi-m0'>Equipo y ayudantes (rol solo lectura)</h2>"
+            "<p class='tavi-note tavi-m0'>Agrega a tu ayudante de cocina o cuadrilla para que "
+            "vea solo sus pedidos asignados en /cocina sin acceder a tu banco ni a saldos.</p>"
+            f"<ul class='tavi-list'>{''.join(helper_rows)}</ul>"
+            "<form class='tavi-form-grid' method='post' action='/panel/helpers'>"
+            f"<input type='hidden' name='csrf_token' value='{escaped_csrf}'/>"
+            "<label class='tavi-field'>Nombre del ayudante"
+            "<input class='tavi-input' name='display_name' required maxlength='80' "
+            "placeholder='Beto · Cocina o Chavo · Cuadrilla'/></label>"
+            "<label class='tavi-field'>Asignar pedido inicial (opcional)"
+            f"<select class='tavi-input' name='assign_order_id'>{''.join(assign_options)}"
+            "</select></label>"
+            "<div class='tavi-field-full'>"
+            "<button class='tavi-btn tavi-btn-outline' type='submit'>"
+            "Agregar ayudante y generar código de acceso</button>"
+            "</div>"
+            "</form>"
+            "</section>"
+        )
+
         content = (
             "<h1 class='tavi-title'>Panel del negocio (micro-ERP ligero)</h1>"
             f"{banner_html}"
@@ -956,6 +1019,7 @@ def build_kitchen_and_landing_router(
             "<h2 class='tavi-h2'>Pedidos y saldos</h2>"
             f"<ul class='tavi-list'>{''.join(order_rows)}</ul>"
             "</section>"
+            f"{helper_form_html}"
             "<section class='tavi-stack'>"
             "<h2 class='tavi-h2'>Agentes y clientes conectados</h2>"
             f"<ul class='tavi-list'>{''.join(client_rows)}</ul>"
@@ -1080,6 +1144,91 @@ def build_kitchen_and_landing_router(
         except NotFoundError:
             return RedirectResponse(url="/panel?err=client_not_found", status_code=303)
         return RedirectResponse(url="/panel?msg=client_revoked", status_code=303)
+
+    @router.post("/panel/helpers", response_class=HTMLResponse, response_model=None)
+    def panel_create_helper(
+        request: Request,
+        csrf_token: str = Form(default=""),
+        display_name: str = Form(default=""),
+        assign_order_id: str = Form(default=""),
+    ) -> HTMLResponse | RedirectResponse:
+        actor, _ = authenticate_bearer_or_web(
+            request,
+            identity,
+            require_web_session=True,
+            require_csrf=True,
+            form_csrf_token=csrf_token,
+        )
+        if actor.role != "owner":
+            raise ForbiddenError("Only owners can onboard helpers from the panel")
+
+        try:
+            created = identity.create_helper_member(
+                actor=actor,
+                display_name=display_name,
+                assign_order_id=assign_order_id.strip() or None,
+            )
+        except (ValidationError, NotFoundError):
+            return RedirectResponse(url="/panel?err=invalid_helper", status_code=303)
+
+        assigned_txt = (
+            f" · Pedido asignado: <strong>{html.escape(str(created['assigned_reference']))}"
+            "</strong>"
+            if created["assigned_reference"]
+            else ""
+        )
+        content = (
+            "<section class='tavi-card tavi-stack'>"
+            "<span class='tavi-pill tavi-pill-verified'>Ayudante registrado · Solo lectura</span>"
+            "<h1 class='tavi-title'>Código único de acceso para tu ayudante</h1>"
+            f"<p class='tavi-m0'><strong>{html.escape(str(created['display_name']))}</strong>"
+            f"{assigned_txt}</p>"
+            "<div class='tavi-alert-ok'>"
+            "<p class='tavi-m0'>Comparte este código de un solo uso (vigente 1 hora) para que "
+            "entre en <code>/login</code> y vea únicamente sus pedidos asignados en "
+            "<code>/cocina</code> (sin acceso a tu banco ni a saldos):</p>"
+            f"<p class='tavi-m0'><code>{html.escape(str(created['access_code']))}</code></p>"
+            "</div>"
+            "<div class='tavi-btn-row'>"
+            "<a class='tavi-btn tavi-btn-primary' href='/panel'>Volver al panel</a>"
+            "<a class='tavi-btn tavi-btn-outline' href='/chat'>Ir al chat</a>"
+            "</div>"
+            "</section>"
+        )
+        body = render_page(
+            title="TAVI · Código de acceso para ayudante",
+            body_html=content,
+            header_right_html="<a class='tavi-nav-link' href='/panel'>← Volver al panel</a>",
+            footer_html=render_tagline_html(),
+            og_image_path=og_image_url,
+        )
+        return HTMLResponse(
+            content=body,
+            status_code=200,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @router.post("/panel/members/{person_id}/offboard", response_class=RedirectResponse)
+    def panel_offboard_member(
+        request: Request,
+        person_id: str,
+        csrf_token: str = Form(default=""),
+    ) -> RedirectResponse:
+        actor, _ = authenticate_bearer_or_web(
+            request,
+            identity,
+            require_web_session=True,
+            require_csrf=True,
+            form_csrf_token=csrf_token,
+        )
+        if actor.role != "owner":
+            raise ForbiddenError("Only owners can offboard members from the panel")
+
+        try:
+            identity.offboard_member(actor=actor, target_person_id=person_id)
+        except (NotFoundError, ValidationError):
+            return RedirectResponse(url="/panel?err=member_not_found", status_code=303)
+        return RedirectResponse(url="/panel?msg=member_offboarded", status_code=303)
 
     @router.post("/logout", response_class=RedirectResponse)
     def logout_session(
@@ -1625,10 +1774,19 @@ def build_kitchen_and_landing_router(
             f"<p class='tavi-m0'><strong>Destino actual:</strong> "
             f"<span class='tavi-amount'>{masked_dest}</span></p>"
             f"<p class='tavi-note tavi-m0'>{status_copy}</p>"
-            "<div class='tavi-alert-ok'>"
-            "<strong>Valor desde el Día 1:</strong> mientras Banxico activa tu cuenta, "
-            "ya puedes registrar pedidos, fechas de entrega, clientes recurrentes y operar "
-            "Vista Cocina hoy mismo desde tu chat."
+            "<div class='tavi-alert-ok tavi-stack'>"
+            "<strong>Valor desde el Día 1 · Puente Activo de 3 Fases (contra el abandono en la "
+            "espera de Banxico):</strong>"
+            "<ul class='tavi-list'>"
+            "<li class='tavi-list-item'><strong>Fase 1 · Hoy (minuto 1):</strong> opera citas, "
+            "pedidos, saldos fiados y Vista Cocina desde el chat, y ejecuta un cobro de prueba "
+            "real de MXN 0.01 antes de esperar la activación.</li>"
+            "<li class='tavi-list-item'><strong>Fase 2 · Horas 24 y 48:</strong> seguimiento "
+            "proactivo del trámite ante Banxico para eliminar el silencio de espera.</li>"
+            "<li class='tavi-list-item'><strong>Fase 3 · Días 3 a 5 hábiles:</strong> al llegar "
+            "el webhook firmado <code>bank_account.updated (ACTIVE)</code>, se desbloquean "
+            "automáticamente tus cobros CoDi (QR y Push).</li>"
+            "</ul>"
             "</div>"
             "</section>"
             f"{banner_html}"
