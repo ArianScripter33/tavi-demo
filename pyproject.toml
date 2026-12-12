@@ -1,0 +1,94 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tavi"
+version = "0.1.0"
+description = "TAVI — Coordinación verificable de pedidos y anticipos CoDi"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+  "fastapi>=0.115",
+  "httpx>=0.28",
+  "mcp>=1.6",
+  "psycopg[binary]>=3.2",
+  "pydantic>=2.10",
+  "python-multipart>=0.0.20",
+  "segno>=1.6",
+  "standardwebhooks>=1.0",
+  "uvicorn>=0.34",
+]
+
+[project.scripts]
+tavi-server = "tavi.runtime.server:main"
+tavi-mcp = "tavi.runtime.mcp_stdio:main"
+tavi-demo-seed = "tavi.runtime.demo_seed:main"
+
+[dependency-groups]
+dev = [
+  "hypothesis>=6.120",
+  "import-linter>=2.1",
+  "mypy>=1.14",
+  "pytest>=8.3,<10",
+  "ruff>=0.9",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/tavi"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers --strict-config"
+markers = [
+  "contract: Frozen Corte 0 contract and fixture tests (offline, no DB)",
+  "orders: Corte 1 PostgreSQL order, identity, and approval tests",
+  "issue: Corte 2 Pey QR issuance adapter tests",
+  "reconciliation: Corte 3 webhook and reconciliation worker tests",
+  "journeys: Corte 4 web, kitchen, and MCP journey tests",
+  "security: Security, isolation, and negative control tests",
+  "properties: Property-based and fuzz tests",
+  "recovery: Crash and restart recovery tests",
+  "whatsapp: WhatsApp Business Cloud API adapter tests",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "."]
+extend-exclude = [".agents", "work"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["tavi", "tests"]
+
+[tool.ruff.lint]
+select = [
+  "E",
+  "F",
+  "I",
+  "UP",
+  "B",
+  "SIM",
+  "S",
+  "T20",
+  "RUF",
+  "PIE",
+  "PT",
+  "RET",
+  "C4",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["S101"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+explicit_package_bases = true
+warn_unreachable = true
+warn_unused_ignores = true
+mypy_path = ["src"]
+
+[[tool.mypy.overrides]]
+module = ["standardwebhooks", "standardwebhooks.*", "segno", "segno.*"]
+ignore_missing_imports = true

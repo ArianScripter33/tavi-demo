@@ -1,0 +1,21 @@
+stateDiagram-v2
+    [*] --> VersionInicial
+    state "Pedido v1" as VersionInicial
+    state "Chat lee v1" as ChatLee
+    state "Laptop lee v1" as LaptopLee
+    state "Dueña aprueba v1" as Aprobada
+    state "Chat guarda v2 e invalida aprobación" as EditaChat
+    state "Laptop lee v2" as LaptopRelee
+    state "Se revoca el chat" as ChatRevocado
+    state "Laptop guarda v3" as EditaLaptop
+    state "Dueña aprueba v3" as NuevaAprobacion
+    state "Servicio reserva la intención de v3" as IntentoReservado
+    VersionInicial --> ChatLee
+    ChatLee --> LaptopLee
+    LaptopLee --> Aprobada
+    Aprobada --> EditaChat
+    EditaChat --> LaptopRelee
+    LaptopRelee --> ChatRevocado
+    ChatRevocado --> EditaLaptop
+    EditaLaptop --> NuevaAprobacion
+    NuevaAprobacion --> IntentoReservado

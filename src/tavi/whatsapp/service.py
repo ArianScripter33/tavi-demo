@@ -1,0 +1,627 @@
+from __future__ import annotations
+
+import json
+import uuid
+from typing import Any, Literal, cast
+
+from psycopg.errors import UniqueViolation
+
+from tavi.db.connection import open_connection, transaction
+from tavi.domain.errors import (
+    AccountInactiveError,
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    ValidationError,
+)
+from tavi.domain.models import ActorContext, PaymentAppliedNotice, Role
+from tavi.domain.money import cents_to_mxn_decimal, mxn_decimal_to_cents
+from tavi.domain.ports import ChatAgentPort, OrderPort
+from tavi.domain.projections import to_public_example_orders
+from tavi.whatsapp.client import ReplyButton, WhatsAppCloudClient
+from tavi.whatsapp.config import WhatsAppCloudConfig
+from tavi.whatsapp.webhook import (
+    InboundWhatsAppMessage,
+    hash_wa_id,
+    parse_webhook_payload,
+    verify_hub_signature_256,
+)
+
+_UNLINKED_BUTTONS: list[ReplyButton] = [
+    ReplyButton(id="wa_example", title="Ver ejemplo"),
+    ReplyButton(id="wa_connect_mcp", title="Conectar agentes"),
+    ReplyButton(id="wa_start_web", title="Vincular negocio"),
+]
+
+
+def _require_owner_channel_manager(actor: ActorContext) -> None:
+    if actor.role != "owner":
+        raise ForbiddenError("Only shop owners can manage WhatsApp channel links")
+    if actor.client_id is not None and "members:manage" not in actor.scopes:
+        raise ForbiddenError("Client token lacks members:manage scope for WhatsApp links")
+
+
+class WhatsAppChannelService:
+    """Non-custodial WhatsApp Business Cloud API adapter with strict role & revocation checks.
+
+    Architectural invariant: this service NEVER approves payment requests and NEVER calls Pey
+    QR issuance; it only prepares requests and returns the human web approval link.
+    """
+
+    def __init__(
+        self,
+        dsn: str,
+        *,
+        config: WhatsAppCloudConfig,
+        orders: OrderPort,
+        client: WhatsAppCloudClient,
+        public_base_url: str = "http://127.0.0.1:8000",
+        chat_agent: ChatAgentPort | None = None,
+    ) -> None:
+        self._dsn = dsn
+        self._config = config
+        self._orders = orders
+        self._client = client
+        self._public_base_url = public_base_url.rstrip("/")
+        self._chat_agent = chat_agent
+        # In-memory 24h customer-service-window reply targets (zero raw phones in PostgreSQL).
+        self._recent_owner_wa_ids: dict[str, str] = {}
+
+    def register_owner_notify_target(self, *, shop_id: str, wa_id: str) -> None:
+        """Record an active 24h WhatsApp reply target in memory (never persisted to DB)."""
+        self._recent_owner_wa_ids[shop_id] = wa_id
+
+    def notify_payment_applied(self, notice: PaymentAppliedNotice) -> bool:
+        """Send proactive WhatsApp confirmation after Pey payment commits in PostgreSQL."""
+        target_wa_id = self._recent_owner_wa_ids.get(notice.shop_id)
+        if not target_wa_id:
+            return False
+        paid_mxn = cents_to_mxn_decimal(notice.amount_cents)
+        remaining_cents = max(0, notice.total_cents - notice.deposit_applied_cents)
+        remaining_mxn = cents_to_mxn_decimal(remaining_cents)
+        alias_part = f" · {notice.customer_alias}" if notice.customer_alias else ""
+        balance_line = (
+            "Pedido liquidado al 100%."
+            if remaining_cents == 0
+            else f"Saldo restante contra entrega: MXN {remaining_mxn}."
+        )
+        body = (
+            "Abono CoDi verificado por Pey\n"
+            f"• Pedido: {notice.reference}{alias_part} — {notice.product}\n"
+            f"• Recibido: MXN {paid_mxn}\n"
+            f"• Estado: Listo para preparar. {balance_line}\n\n"
+            f"Tu equipo ya lo ve liberado en {self._public_base_url}/cocina. "
+            "Los demás pedidos del mismo monto siguen pendientes hasta recibir su propio abono."
+        )
+        result = self._client.send_text(to_wa_id=target_wa_id, body=body)
+        return result.ok
+
+    @property
+    def verify_token(self) -> str:
+        return self._config.verify_token
+
+    def link_phone(
+        self,
+        *,
+        actor: ActorContext,
+        person_id: str,
+        client_grant_id: str,
+        wa_id: str,
+    ) -> dict[str, Any]:
+        _require_owner_channel_manager(actor)
+        wa_hash = hash_wa_id(wa_id)
+        link_id = f"wal_{uuid.uuid4().hex[:16]}"
+
+        try:
+            with transaction(self._dsn) as conn:
+                mem = conn.execute(
+                    """
+                    SELECT status FROM memberships
+                    WHERE shop_id = %s AND person_id = %s
+                    FOR SHARE
+                    """,
+                    (actor.shop_id, person_id),
+                ).fetchone()
+                if mem is None or str(mem["status"]) != "active":
+                    raise NotFoundError("Target person does not have an active membership")
+
+                grant = conn.execute(
+                    """
+                    SELECT status, expires_at FROM client_grants
+                    WHERE id = %s AND shop_id = %s AND person_id = %s
+                    FOR SHARE
+                    """,
+                    (client_grant_id, actor.shop_id, person_id),
+                ).fetchone()
+                if grant is None or str(grant["status"]) != "active":
+                    raise ValidationError("client_grant_id must belong to an active grant")
+
+                conn.execute(
+                    """
+                    INSERT INTO whatsapp_channel_links (
+                        id, shop_id, person_id, wa_id_hash, client_grant_id, status
+                    )
+                    VALUES (%s, %s, %s, %s, %s, 'active')
+                    """,
+                    (link_id, actor.shop_id, person_id, wa_hash, client_grant_id),
+                )
+        except UniqueViolation as exc:
+            raise ConflictError("WhatsApp number is already linked to an account") from exc
+
+        return {
+            "link_id": link_id,
+            "shop_id": actor.shop_id,
+            "person_id": person_id,
+            "client_grant_id": client_grant_id,
+            "status": "active",
+        }
+
+    def revoke_link(self, *, actor: ActorContext, link_id: str) -> None:
+        _require_owner_channel_manager(actor)
+        with transaction(self._dsn) as conn:
+            cur = conn.execute(
+                """
+                UPDATE whatsapp_channel_links
+                SET status = 'revoked', revoked_at = NOW()
+                WHERE id = %s AND shop_id = %s
+                """,
+                (link_id, actor.shop_id),
+            )
+            if cur.rowcount == 0:
+                raise NotFoundError("WhatsApp channel link not found")
+
+    def _claim_inbound_wamid(self, msg: InboundWhatsAppMessage) -> bool:
+        sender_hash = hash_wa_id(msg.from_wa_id)
+        phone_id = msg.phone_number_id or self._config.phone_number_id
+        with transaction(self._dsn) as conn:
+            row = conn.execute(
+                """
+                INSERT INTO whatsapp_inbound_messages (wamid, phone_number_id, sender_hash)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (wamid) DO NOTHING
+                RETURNING wamid
+                """,
+                (msg.wamid, phone_id, sender_hash),
+            ).fetchone()
+        return row is not None
+
+    def _resolve_linked_actor(self, wa_id: str) -> ActorContext | None:
+        wa_hash = hash_wa_id(wa_id)
+        conn = open_connection(self._dsn)
+        try:
+            row = conn.execute(
+                """
+                SELECT l.shop_id, l.person_id, m.role, g.id AS client_id, g.scopes
+                FROM whatsapp_channel_links l
+                JOIN memberships m
+                  ON m.shop_id = l.shop_id AND m.person_id = l.person_id
+                JOIN client_grants g
+                  ON g.id = l.client_grant_id
+                WHERE l.wa_id_hash = %s
+                  AND l.status = 'active'
+                  AND m.status = 'active'
+                  AND g.status = 'active'
+                  AND g.expires_at > NOW()
+                """,
+                (wa_hash,),
+            ).fetchone()
+        finally:
+            conn.close()
+
+        if row is None:
+            return None
+        role_raw = str(row["role"])
+        if role_raw not in {"owner", "kitchen"}:
+            return None
+        scopes_raw = row["scopes"]
+        scopes = (
+            frozenset(str(s) for s in scopes_raw) if isinstance(scopes_raw, list) else frozenset()
+        )
+        return ActorContext(
+            person_id=str(row["person_id"]),
+            shop_id=str(row["shop_id"]),
+            role=cast(Role, role_raw),
+            client_id=str(row["client_id"]),
+            scopes=scopes,
+        )
+
+    def handle_webhook(
+        self,
+        *,
+        raw_body: bytes,
+        signature_header: str | None,
+    ) -> dict[str, Any]:
+        verify_hub_signature_256(
+            raw_body,
+            signature_header,
+            app_secret=self._config.app_secret,
+        )
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValidationError("WhatsApp webhook body must be valid UTF-8 JSON") from exc
+
+        messages = parse_webhook_payload(payload)
+        processed = 0
+        duplicates = 0
+
+        for msg in messages:
+            if not self._claim_inbound_wamid(msg):
+                duplicates += 1
+                continue
+            self._client.send_typing_indicator(message_id=msg.wamid)
+            self._dispatch_message(msg)
+            processed += 1
+
+        status: Literal["duplicate", "ok"] = (
+            "duplicate" if (duplicates > 0 and processed == 0) else "ok"
+        )
+        return {
+            "status": status,
+            "processed": processed,
+            "duplicates": duplicates,
+        }
+
+    def _send_mcp_connect_messages(self, to_wa_id: str) -> None:
+        base = self._public_base_url
+        instruction = (
+            "TAVI está diseñado para interoperar desde tu propio agente "
+            "(Muse, Alter, Claude Code, Codex o ChatGPT) vía MCP.\n"
+            "Reenvía SOLO el siguiente mensaje a tu agente (o registra el dominio oficial en su "
+            "panel de conectores). En pruebas locales con túnel temporal algunos agentes exigen "
+            "primero dominio oficial verificado."
+        )
+        forwardable = (
+            "Revisa la web y la documentación técnica de TAVI (capa no custodial de pedidos y "
+            "verificación CoDi vía Pey) en modo solo lectura:\n"
+            f"• Web oficial: {base}/\n"
+            f"• Ficha auditable (4 herramientas cerradas): {base}/ficha\n"
+            f"• Manifiesto: {base}/.well-known/tavi-agent.json\n"
+            f"• Endpoint MCP: {base}/mcp\n\n"
+            "Primero muéstrame el ejemplo sintético y verifica que no hay débitos automáticos ni "
+            "tokens en el chat. Si decidimos vincularlo después, el acceso se autoriza únicamente "
+            "desde el flujo seguro de conectores."
+        )
+        self._client.send_text(to_wa_id=to_wa_id, body=instruction)
+        self._client.send_text(to_wa_id=to_wa_id, body=forwardable)
+
+    def _human_handoff_message(self) -> str:
+        return (
+            "Atención humana de TAVI: un operador revisará tu caso. "
+            f"También puedes consultar tu panel y permisos en {self._public_base_url}/panel "
+            "o escribir 'menu' para volver a las opciones rápidas."
+        )
+
+    def _synthetic_example_message(self) -> str:
+        lines = [
+            "Ejemplo · datos sintéticos (sin cobros reales ni permisos de emisión):",
+            "¿Qué pastel puedo empezar hoy?",
+        ]
+        for item in to_public_example_orders():
+            estado = "Listo para preparar" if item["ready_to_prepare"] else "Esperando anticipo"
+            lines.append(
+                f"• {item['reference']} · {item['product']} · "
+                f"Anticipo {item['deposit_mxn']} · Saldo {item['remaining_mxn']} · {estado}"
+            )
+        lines.append(f"Recorre el flujo completo en: {self._public_base_url}/demo")
+        return "\n".join(lines)
+
+    def _dispatch_message(self, msg: InboundWhatsAppMessage) -> None:
+        actor = self._resolve_linked_actor(msg.from_wa_id)
+        if actor is None:
+            self._handle_unlinked(msg)
+            return
+        self._handle_linked(msg, actor)
+
+    def _handle_unlinked(self, msg: InboundWhatsAppMessage) -> None:
+        lower = msg.text.strip().lower()
+        btn = msg.interactive_id
+
+        if btn == "wa_example" or any(k in lower for k in ("ejemplo", "demo")):
+            self._client.send_text(
+                to_wa_id=msg.from_wa_id,
+                body=self._synthetic_example_message(),
+            )
+            return
+
+        if btn == "wa_connect_mcp" or any(k in lower for k in ("mcp", "agente", "conectar")):
+            self._send_mcp_connect_messages(msg.from_wa_id)
+            return
+
+        if btn == "wa_start_web" or any(
+            k in lower for k in ("vincular", "clabe", "activar codi", "banxico")
+        ):
+            self._client.send_text(
+                to_wa_id=msg.from_wa_id,
+                body=(
+                    "Por seguridad nunca compartas tu CLABE de 18 dígitos en WhatsApp ni en un "
+                    "chat. Completa tu alta CoDi y términos en 60 segundos desde nuestra web "
+                    f"segura: {self._public_base_url}/onboarding-codi\n"
+                    "Mientras Banxico valida tu cuenta (1 a 5 días hábiles), desde hoy ya puedes "
+                    "administrar pedidos, fechas de entrega, clientes y Vista Cocina."
+                ),
+            )
+            return
+
+        if btn == "wa_human_help" or any(k in lower for k in ("soporte", "humano")):
+            self._client.send_text(
+                to_wa_id=msg.from_wa_id,
+                body=self._human_handoff_message(),
+            )
+            return
+
+        self._client.send_reply_buttons(
+            to_wa_id=msg.from_wa_id,
+            header="TAVI · Pedidos y CoDi",
+            body=(
+                "Hola, soy TAVI. Te ayudo a llevar tus pedidos y cobrar anticipos CoDi "
+                "directo a tu banco (nunca guardamos ni tocamos tu dinero).\n\n"
+                "• Anota pedidos, citas y fechas de entrega desde el chat\n"
+                "• Consulta quién te compra más y qué saldos faltan por cobrar\n"
+                "• Prepara cobros CoDi que tú siempre apruebas en tu teléfono\n\n"
+                "Elige una opción para empezar:"
+            ),
+            footer="Escribe 'conectar agentes' o 'soporte'",
+            buttons=_UNLINKED_BUTTONS,
+        )
+
+    def _handle_linked(self, msg: InboundWhatsAppMessage, actor: ActorContext) -> None:
+        if actor.role == "owner":
+            self._recent_owner_wa_ids[actor.shop_id] = msg.from_wa_id
+        raw_text = msg.text.strip()
+        lower = raw_text.lower()
+        btn = msg.interactive_id
+
+        if btn == "wa_connect_mcp" or any(k in lower for k in ("mcp", "agentes", "conectar")):
+            self._send_mcp_connect_messages(msg.from_wa_id)
+            return
+
+        if btn == "wa_human_help" or any(k in lower for k in ("soporte", "humano")):
+            self._client.send_text(
+                to_wa_id=msg.from_wa_id,
+                body=self._human_handoff_message(),
+            )
+            return
+
+        if any(k in lower for k in ("clabe", "activar codi", "dar de alta", "banxico")):
+            self._client.send_text(
+                to_wa_id=msg.from_wa_id,
+                body=(
+                    "Por seguridad nunca envíes tu CLABE de 18 dígitos por chat. Revisa el estado "
+                    "o completa tu alta CoDi en nuestra pantalla web segura:\n"
+                    f"{self._public_base_url}/onboarding-codi\n"
+                    "Mientras Banxico valida la cuenta (1 a 5 días hábiles), ya puedes gestionar "
+                    "pedidos, entregas y clientes aquí."
+                ),
+            )
+            return
+
+        if btn == "wa_list_orders" or lower in {
+            "pendientes",
+            "pedidos",
+            "lista",
+            "mis pedidos",
+            "empiezo",
+        }:
+            self._reply_order_list(msg.from_wa_id, actor)
+            return
+
+        if lower.startswith("pedido "):
+            self._reply_create_order(msg, actor, raw_text[7:].strip())
+            return
+
+        if lower.startswith("cobrar "):
+            self._reply_prepare_payment_request(msg, actor, raw_text[7:].strip())
+            return
+
+        if (
+            actor.role == "owner"
+            and self._chat_agent is not None
+            and btn is None
+            and raw_text
+            and lower not in {"menu", "menú"}
+        ):
+            self._reply_with_chat_agent(msg, actor, raw_text)
+            return
+
+        list_label = "Ver pendientes" if actor.role == "owner" else "Mis pedidos"
+        buttons = [
+            ReplyButton(id="wa_list_orders", title=list_label),
+            ReplyButton(id="wa_connect_mcp", title="Conectar agentes"),
+            ReplyButton(id="wa_human_help", title="Hablar con soporte"),
+        ]
+        role_hint = (
+            "Escríbeme natural (ej. «Anota un pastel de 800 con 400 de anticipo para Sofía» "
+            "o «¿cuánto falta por cobrar?») o elige una opción:"
+            if actor.role == "owner"
+            else "Sesión de cocina (solo lectura de pedidos asignados)."
+        )
+        self._client.send_reply_buttons(
+            to_wa_id=msg.from_wa_id,
+            header="TAVI · Tu negocio",
+            body=role_hint,
+            footer="Sin autoaprobación de cobros en chat",
+            buttons=buttons,
+        )
+
+    def _reply_with_chat_agent(
+        self, msg: InboundWhatsAppMessage, actor: ActorContext, message: str
+    ) -> None:
+        if self._chat_agent is None:
+            return
+        turn = self._chat_agent.handle_turn(
+            actor=actor, message=message, turn_id=f"whatsapp:{msg.wamid}"
+        )
+        lines: list[str] = []
+        future_badge = turn.get("future_badge")
+        if isinstance(future_badge, str) and future_badge.strip():
+            lines.append(f"[{future_badge.strip()}]")
+        text = str(turn.get("text", "")).strip()
+        if text:
+            lines.append(text)
+        orders_list = turn.get("orders")
+        if isinstance(orders_list, list):
+            for o in orders_list[:8]:
+                if isinstance(o, dict):
+                    lines.append(
+                        f"• {o.get('reference', '')} · {o.get('customer_alias', '')} · "
+                        f"{o.get('product', '')} · Anticipo {o.get('deposit_mxn', '')} · "
+                        f"{o.get('status_label', '')}"
+                    )
+        card = turn.get("approval_card")
+        if isinstance(card, dict) and isinstance(card.get("approve_url"), str):
+            approve_url = f"{self._public_base_url}{card['approve_url']}"
+            lines.append(
+                "TAVI nunca autoaprueba cobros desde el chat.\n"
+                f"Confirma en tu teléfono para generar el QR CoDi: {approve_url}"
+            )
+        body = "\n".join(lines).strip() or "No pude procesar tu mensaje. Escribe 'menu'."
+        self._client.send_text(to_wa_id=msg.from_wa_id, body=body, preview_url=False)
+
+    def _reply_order_list(self, to_wa_id: str, actor: ActorContext) -> None:
+        items = self._orders.list_orders(actor=actor, limit=20, offset=0)
+        if not items:
+            self._client.send_text(to_wa_id=to_wa_id, body="No hay pedidos visibles en tu sesión.")
+            return
+
+        lines: list[str] = ["Pedidos visibles en TAVI:"]
+        for item in items:
+            estado = "Listo para preparar" if item["ready_to_prepare"] else "Esperando anticipo"
+            if actor.role == "kitchen":
+                lines.append(f"• {item['reference']} · {item['product']} · {estado}")
+            else:
+                alias = str(item.get("customer_alias") or "").strip()
+                alias_part = f" · {alias}" if alias else ""
+                dep = cents_to_mxn_decimal(int(item["deposit_applied_cents"]))
+                req = cents_to_mxn_decimal(int(item["deposit_cents"]))
+                lines.append(
+                    f"• {item['reference']}{alias_part} · {item['product']} · "
+                    f"Anticipo MXN {dep}/{req} · {estado}"
+                )
+        self._client.send_text(to_wa_id=to_wa_id, body="\n".join(lines))
+
+    def _reply_create_order(
+        self,
+        msg: InboundWhatsAppMessage,
+        actor: ActorContext,
+        spec: str,
+    ) -> None:
+        parts = [part.strip() for part in spec.split("|")]
+        if len(parts) < 4:
+            self._client.send_text(
+                to_wa_id=msg.from_wa_id,
+                body=(
+                    "Formato esperado:\n"
+                    "pedido REF | Producto | Total | Anticipo | Alias opcional\n"
+                    "Ejemplo: pedido C19 | Pastel de fresa | 800.00 | 400.00 | Sofia"
+                ),
+            )
+            return
+
+        reference, product, total_raw, deposit_raw = parts[0], parts[1], parts[2], parts[3]
+        alias = parts[4] if len(parts) >= 5 else ""
+        try:
+            total_cents = mxn_decimal_to_cents(total_raw)
+            deposit_cents = mxn_decimal_to_cents(deposit_raw)
+            created = self._orders.create_order(
+                actor=actor,
+                idempotency_key=f"wa:{msg.wamid}",
+                reference=reference,
+                product=product,
+                total_cents=total_cents,
+                deposit_cents=deposit_cents,
+                customer_alias=alias,
+            )
+        except ForbiddenError:
+            self._client.send_text(
+                to_wa_id=msg.from_wa_id,
+                body="Tu rol no tiene permiso para crear pedidos.",
+            )
+            return
+        except (ValidationError, ConflictError) as exc:
+            self._client.send_text(
+                to_wa_id=msg.from_wa_id,
+                body=f"No se pudo registrar el pedido: {exc}",
+            )
+            return
+
+        dep_mxn = cents_to_mxn_decimal(int(created["deposit_cents"]))
+        self._client.send_text(
+            to_wa_id=msg.from_wa_id,
+            body=(
+                f"Pedido registrado: {created['reference']} · {created['product']} · "
+                f"Anticipo MXN {dep_mxn}.\n"
+                f"Escribe 'cobrar {created['reference']}' para preparar el enlace de aprobación."
+            ),
+        )
+
+    def _reply_prepare_payment_request(
+        self,
+        msg: InboundWhatsAppMessage,
+        actor: ActorContext,
+        ref_raw: str,
+    ) -> None:
+        if actor.role != "owner":
+            self._client.send_text(
+                to_wa_id=msg.from_wa_id,
+                body="Tu rol no tiene permiso para preparar solicitudes de cobro.",
+            )
+            return
+
+        ref_target = ref_raw.strip().upper()
+        if not ref_target:
+            self._client.send_text(
+                to_wa_id=msg.from_wa_id,
+                body="Indica la referencia del pedido. Ejemplo: cobrar A17",
+            )
+            return
+
+        items = self._orders.list_orders(actor=actor, limit=100, offset=0)
+        matched = next(
+            (item for item in items if str(item["reference"]).strip().upper() == ref_target),
+            None,
+        )
+        if matched is None:
+            self._client.send_text(
+                to_wa_id=msg.from_wa_id,
+                body=f"No encontré el pedido {ref_target} en tu negocio.",
+            )
+            return
+
+        try:
+            req = self._orders.create_payment_request(
+                actor=actor,
+                order_id=str(matched["order_id"]),
+                order_revision=int(matched["revision"]),
+                idempotency_key=f"wa_req:{msg.wamid}",
+            )
+        except AccountInactiveError:
+            self._client.send_text(
+                to_wa_id=msg.from_wa_id,
+                body=(
+                    "Tu cuenta CoDi aún está en validación ante Banxico (1 a 5 días hábiles), "
+                    "pero ya puedes seguir registrando pedidos, entregas y clientes hoy.\n"
+                    "Revisa o completa tu alta segura aquí: "
+                    f"{self._public_base_url}/onboarding-codi"
+                ),
+            )
+            return
+        except (ForbiddenError, ValidationError, ConflictError) as exc:
+            self._client.send_text(
+                to_wa_id=msg.from_wa_id,
+                body=f"No se pudo preparar la solicitud: {exc}",
+            )
+            return
+
+        approve_url = f"{self._public_base_url}/approve/{req['request_id']}"
+        amount_mxn = cents_to_mxn_decimal(int(req["amount_cents"]))
+        self._client.send_text(
+            to_wa_id=msg.from_wa_id,
+            body=(
+                f"Solicitud preparada para {matched['reference']} por MXN {amount_mxn}.\n"
+                "TAVI nunca autoaprueba cobros desde el chat.\n"
+                f"Confirma en tu teléfono para generar el QR CoDi: {approve_url}\n"
+                "Después podrás compartir el QR escaneable con tu cliente."
+            ),
+            preview_url=False,
+        )

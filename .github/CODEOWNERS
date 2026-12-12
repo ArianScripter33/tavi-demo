@@ -1,0 +1,28 @@
+# Protección de radio de impacto (Frontier Tier C · CODEOWNERS)
+# @tavi-maintainer es un marcador provisional: sustituir por el handle real de GitHub
+# cuando se vincule un repositorio remoto.
+
+# Casos congelados, contratos y verificación formal (Anti-Goodhart)
+/tests/cases/                @tavi-maintainer
+/tests/contracts/            @tavi-maintainer
+/specs/formal/               @tavi-maintainer
+
+# Migraciones, identidad, proveedor externo, conciliación y superficie MCP
+/db/                         @tavi-maintainer
+/src/tavi/identity/          @tavi-maintainer
+/src/tavi/orders/            @tavi-maintainer
+/src/tavi/requests/          @tavi-maintainer
+/src/tavi/pey/               @tavi-maintainer
+/src/tavi/reconciliation/    @tavi-maintainer
+/src/tavi/chat/              @tavi-maintainer
+/src/tavi/runtime/           @tavi-maintainer
+/src/tavi/mcp/               @tavi-maintainer
+/src/tavi/web/               @tavi-maintainer
+/src/tavi/whatsapp/          @tavi-maintainer
+
+# Guardrails y configuración de CI/tooling
+/pyproject.toml              @tavi-maintainer
+/.importlinter               @tavi-maintainer
+/.github/                    @tavi-maintainer
+/scripts/build_public_bundle.py @tavi-maintainer
+/scripts/public_bundle_files.txt @tavi-maintainer

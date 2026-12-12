@@ -1,0 +1,658 @@
+/* TAVI · Interfaz conversacional viva (/chat)
+ * 100% CSP-safe (style-src 'self', img-src 'self' data:), <= 100 cols para ruff.
+ */
+
+:root {
+  --tavi-bone: #F6F3EC;
+  --tavi-surface: #FBF9F5;
+  --tavi-concrete: #E7E1D6;
+  --tavi-border: #DDD5C7;
+  --tavi-espresso: #231F1D;
+  --tavi-muted: #635B55;
+  --tavi-terracotta: #C47D63;
+  --tavi-terracotta-ink: #8C4730;
+  --tavi-terracotta-soft: #F6E9E3;
+  --tavi-emerald: #12805C;
+  --tavi-emerald-bright: #1FA377;
+  --tavi-emerald-ink: #0D5E43;
+  --tavi-emerald-soft: #E3F2EC;
+  --chat-bg: #1B1816;
+  --chat-bar: #231F1D;
+  --chat-agent: #2A2522;
+  --chat-agent-border: #3A332E;
+  --chat-owner: #0E4D38;
+  --chat-owner-border: #196B4F;
+  --chat-text: #F6F3EC;
+  --chat-muted: #B6ADA5;
+  --chat-shadow: 0 22px 54px rgba(27, 24, 22, 0.22), 0 4px 12px rgba(27, 24, 22, 0.12);
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  min-height: 100%;
+  background: var(--tavi-bone);
+  color: var(--tavi-espresso);
+  font-family: var(--font-sans);
+  line-height: 1.48;
+  -webkit-font-smoothing: antialiased;
+}
+
+a:focus-visible,
+button:focus-visible,
+input:focus-visible {
+  outline: 2px solid var(--tavi-emerald-bright);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+.tavi-chat-page {
+  max-width: 1160px;
+  margin: 0 auto;
+  padding: 16px 14px 28px;
+}
+
+.tavi-chat-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.tavi-chat-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  text-decoration: none;
+  color: var(--tavi-espresso);
+}
+
+.tavi-chat-top-links {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.tavi-top-pill-form {
+  margin: 0;
+  display: inline-flex;
+}
+
+button.tavi-top-pill {
+  cursor: pointer;
+  font: inherit;
+}
+
+.tavi-top-pill-primary {
+  background: var(--tavi-emerald);
+  color: #FBF9F5;
+  border-color: var(--tavi-emerald);
+}
+
+.tavi-mcp-share-box {
+  background: var(--tavi-bone);
+  border: 1px solid var(--tavi-border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  line-height: 1.45;
+  color: var(--tavi-espresso);
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin: 8px 0;
+}
+
+.tavi-copy-btn {
+  width: 100%;
+  padding: 9px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--tavi-border);
+  background: var(--tavi-espresso);
+  color: var(--tavi-bone);
+  font: inherit;
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.tavi-top-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 13px;
+  border-radius: 999px;
+  background: var(--tavi-surface);
+  border: 1px solid var(--tavi-border);
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--tavi-espresso);
+  text-decoration: none;
+}
+
+.tavi-top-pill:hover { border-color: var(--tavi-espresso); }
+
+/* Pestañas móviles: Chat Dueña | Vista Cocina */
+.tavi-mobile-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  padding: 4px;
+  margin-bottom: 12px;
+  border-radius: 999px;
+  background: var(--tavi-concrete);
+  border: 1px solid var(--tavi-border);
+}
+
+.tavi-mobile-tab {
+  min-height: 40px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--tavi-muted);
+  font-family: var(--font-sans);
+  font-size: 0.86rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.tavi-mobile-tab.is-active {
+  background: var(--tavi-espresso);
+  color: var(--tavi-bone);
+}
+
+/* Grid principal: 62% Chat + 38% Panel lateral de Cocina y Estado MCP */
+.tavi-workspace-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 20px;
+  align-items: start;
+}
+
+@media (min-width: 960px) {
+  .tavi-chat-page { padding: 22px 24px 40px; }
+  .tavi-mobile-tabs { display: none; }
+  .tavi-workspace-grid {
+    grid-template-columns: minmax(0, 62%) minmax(0, 38%);
+    gap: 24px;
+  }
+}
+
+.tavi-pane.is-hidden-mobile { display: none; }
+@media (min-width: 960px) {
+  .tavi-pane.is-hidden-mobile { display: flex; }
+}
+
+/* Ventana del chat inmersivo (carbón espresso cálido) */
+.tavi-chat-frame {
+  display: flex;
+  flex-direction: column;
+  height: min(78vh, 720px);
+  min-height: 540px;
+  background: var(--chat-bg);
+  color: var(--chat-text);
+  border-radius: 24px;
+  border: 1px solid #352E2A;
+  box-shadow: var(--chat-shadow);
+  overflow: hidden;
+}
+
+@media (max-width: 520px) {
+  .tavi-chat-page { padding: 10px 10px 18px; }
+  .tavi-chat-frame {
+    height: calc(100dvh - 122px);
+    min-height: 480px;
+    border-radius: 20px;
+  }
+}
+
+.tavi-chat-header {
+  display: grid;
+  grid-template-columns: 40px 1fr 40px;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 14px;
+  background: var(--chat-bar);
+  border-bottom: 1px solid #332D29;
+}
+
+.tavi-chat-agent-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 2px;
+}
+
+.tavi-agent-avatar {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 1px solid #3F3732;
+  display: block;
+}
+
+.tavi-agent-name {
+  font-size: 0.9rem;
+  font-weight: 700;
+  color: var(--chat-text);
+  line-height: 1.15;
+}
+
+.tavi-agent-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.72rem;
+  color: var(--chat-muted);
+}
+
+.tavi-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--tavi-emerald-bright);
+}
+
+.tavi-icon-btn {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  border: 1px solid #3B342F;
+  background: #282320;
+  color: var(--chat-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  text-decoration: none;
+}
+
+.tavi-icon-btn:hover { background: #342E2A; }
+
+/* Lienzo del chat con doodle geométrico propio de TAVI al ~5% */
+.tavi-chat-messages {
+  flex: 1;
+  overflow-y: auto;
+  padding: 16px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  background-color: var(--chat-bg);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160' viewBox='0 0 160 160' fill='none'%3E%3Cg opacity='0.05' stroke='%23F6F3EC' stroke-width='1.4' stroke-linecap='round'%3E%3Cpath d='M32 24h-7a7 7 0 0 0 0 14h5a4 4 0 0 0 4-4'/%3E%3Cpath d='M36 38h7a7 7 0 0 0 0-14h-5a4 4 0 0 0-4 4'/%3E%3Crect x='106' y='20' width='18' height='18' rx='3'/%3E%3Cpath d='M111 26h8M111 31h5'/%3E%3Crect x='24' y='106' width='16' height='16' rx='2'/%3E%3Crect x='27' y='109' width='4' height='4'/%3E%3Crect x='33' y='115' width='4' height='4'/%3E%3Ccircle cx='116' cy='114' r='9'/%3E%3Cpath d='M112 114l3 3 5-6'/%3E%3C/g%3E%3C/svg%3E");
+}
+
+.tavi-date-divider {
+  align-self: center;
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: rgba(42, 37, 34, 0.9);
+  border: 1px solid #352F2B;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--chat-muted);
+}
+
+.tavi-msg {
+  max-width: 88%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tavi-msg-owner { align-self: flex-end; align-items: flex-end; }
+.tavi-msg-agent { align-self: flex-start; align-items: flex-start; }
+
+.tavi-bubble {
+  padding: 11px 14px;
+  border-radius: 18px;
+  font-size: 0.92rem;
+  line-height: 1.46;
+  white-space: pre-line;
+  word-break: break-word;
+}
+
+.tavi-msg-owner .tavi-bubble {
+  background: var(--chat-owner);
+  border: 1px solid var(--chat-owner-border);
+  border-bottom-right-radius: 6px;
+  color: var(--chat-text);
+}
+
+.tavi-msg-agent .tavi-bubble {
+  background: var(--chat-agent);
+  border: 1px solid var(--chat-agent-border);
+  border-bottom-left-radius: 6px;
+  color: var(--chat-text);
+}
+
+.tavi-bubble-time {
+  font-size: 0.68rem;
+  color: var(--chat-muted);
+  margin-top: 2px;
+  padding: 0 4px;
+}
+
+/* Pastillas técnicas de traza MCP */
+.tavi-mcp-trace {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: #211D1B;
+  border: 1px solid #38312C;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: #CFC6BD;
+}
+
+.tavi-mcp-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--tavi-emerald-bright);
+}
+
+/* Tarjeta incrustada dentro de burbuja (aprobación humana, pedidos, visión futura) */
+.tavi-inbubble-card {
+  margin-top: 8px;
+  padding: 12px;
+  border-radius: 14px;
+  background: #1F1B19;
+  border: 1px solid #3D3530;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tavi-inbubble-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 0.84rem;
+}
+
+.tavi-inbubble-row + .tavi-inbubble-row {
+  padding-top: 8px;
+  border-top: 1px solid #322C28;
+}
+
+.tavi-amount {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tavi-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.tavi-pill-verified {
+  background: rgba(31, 163, 119, 0.16);
+  color: #6CE0B6;
+  border: 1px solid rgba(31, 163, 119, 0.35);
+}
+
+.tavi-pill-pending {
+  background: rgba(231, 225, 214, 0.12);
+  color: #D2C9BF;
+  border: 1px solid rgba(231, 225, 214, 0.2);
+}
+
+.tavi-pill-future {
+  background: rgba(196, 125, 99, 0.18);
+  color: #F0B49E;
+  border: 1px solid rgba(196, 125, 99, 0.42);
+}
+
+.tavi-approve-cta {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 42px;
+  padding: 9px 14px;
+  border-radius: 999px;
+  background: var(--tavi-emerald);
+  color: #FBF9F5;
+  font-weight: 600;
+  font-size: 0.86rem;
+  text-decoration: none;
+  border: 0;
+  cursor: pointer;
+}
+
+.tavi-approve-cta:hover { background: var(--tavi-emerald-bright); }
+
+.tavi-inline-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.tavi-inline-btn {
+  min-height: 36px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid #483F39;
+  background: #2F2926;
+  color: var(--chat-text);
+  font-family: var(--font-sans);
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.tavi-inline-btn-primary {
+  background: var(--tavi-emerald);
+  border-color: var(--tavi-emerald);
+  color: #FBF9F5;
+}
+
+.tavi-inline-btn:hover { filter: brightness(1.08); }
+
+/* Carrusel de chips rápidos encima del compositor */
+.tavi-chips-rail {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 10px 12px 8px;
+  background: var(--chat-bar);
+  border-top: 1px solid #302A26;
+  scrollbar-width: none;
+}
+
+.tavi-chips-rail::-webkit-scrollbar { display: none; }
+
+.tavi-chip {
+  flex: 0 0 auto;
+  padding: 7px 12px;
+  border-radius: 999px;
+  border: 1px solid #403833;
+  background: #2A2522;
+  color: #EDE6DD;
+  font-family: var(--font-sans);
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.tavi-chip:hover { border-color: var(--tavi-emerald-bright); }
+
+.tavi-chip-future {
+  border-color: rgba(196, 125, 99, 0.55);
+  color: #F0B49E;
+}
+
+/* Compositor inferior */
+.tavi-composer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px 12px;
+  background: var(--chat-bar);
+}
+
+.tavi-composer-input {
+  flex: 1;
+  min-height: 42px;
+  padding: 9px 14px;
+  border-radius: 999px;
+  border: 1px solid #3D3530;
+  background: #1B1816;
+  color: var(--chat-text);
+  font-family: var(--font-sans);
+  font-size: 0.9rem;
+}
+
+.tavi-composer-input::placeholder { color: #8C827A; }
+
+.tavi-send-btn {
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
+  border: 0;
+  background: var(--tavi-emerald);
+  color: #FBF9F5;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.tavi-send-btn:hover { background: var(--tavi-emerald-bright); }
+
+/* Columna lateral viva: Vista Cocina + Estado MCP */
+.tavi-side-column {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.tavi-side-card {
+  background: var(--tavi-surface);
+  border: 1px solid var(--tavi-border);
+  border-radius: 20px;
+  padding: 18px;
+  box-shadow: 0 10px 28px rgba(35, 31, 29, 0.05);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.tavi-side-eyebrow {
+  margin: 0;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--tavi-terracotta-ink);
+}
+
+.tavi-side-title {
+  margin: 0;
+  font-size: 1.12rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.tavi-kitchen-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tavi-kitchen-item {
+  padding: 14px 16px;
+  border-radius: 14px;
+  background: var(--tavi-bone);
+  border: 1px solid var(--tavi-border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tavi-kitchen-item.is-pending { opacity: 0.74; }
+
+.tavi-kitchen-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tavi-kitchen-code {
+  font-family: var(--font-mono);
+  font-size: 1.5rem;
+  font-weight: 700;
+  line-height: 1.1;
+}
+
+.tavi-pill-light-verified {
+  background: var(--tavi-emerald-soft);
+  color: var(--tavi-emerald-ink);
+}
+
+.tavi-pill-light-pending {
+  background: var(--tavi-concrete);
+  color: var(--tavi-muted);
+}
+
+.tavi-guard-box {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--tavi-terracotta-soft);
+  border: 1px solid rgba(196, 125, 99, 0.35);
+  font-size: 0.82rem;
+  color: var(--tavi-terracotta-ink);
+  font-weight: 600;
+}
+
+.tavi-side-note {
+  margin: 0;
+  font-size: 0.82rem;
+  color: var(--tavi-muted);
+}
+
+.tavi-tools-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tavi-tool-tag {
+  padding: 4px 9px;
+  border-radius: 8px;
+  background: var(--tavi-bone);
+  border: 1px solid var(--tavi-border);
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  color: var(--tavi-espresso);
+}

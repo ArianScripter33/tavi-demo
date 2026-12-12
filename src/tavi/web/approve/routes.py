@@ -1,0 +1,442 @@
+from __future__ import annotations
+
+import html
+import re
+from urllib.parse import quote, urlsplit
+
+from fastapi import APIRouter, Form, Query, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
+
+from tavi.domain.errors import ForbiddenError, NotFoundError, UnauthorizedError, ValidationError
+from tavi.domain.money import cents_to_mxn_decimal
+from tavi.domain.ports import IssuancePort
+from tavi.identity.service import IdentityService
+from tavi.orders.service import OrderService
+from tavi.web.qr_render import render_qr_data_uri
+from tavi.web.security import SESSION_COOKIE_NAME, authenticate_bearer_or_web, http_origin
+from tavi.web.ui import ICON_QR, ICON_SHIELD, render_page, render_tagline_html
+
+_DRAFT_REF_RE = re.compile(r"^drf_[A-Za-z0-9_-]{8,64}$")
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_SAFE_RETURN_PATH_RE = re.compile(
+    r"^(/|/chat|/panel|/cocina|/onboarding-codi|/approve/[A-Za-z0-9_-]{1,64})$"
+)
+
+
+def _enforce_same_origin_post(request: Request) -> None:
+    """Reject cross-site browser form submissions (Fetch Metadata + Origin Login CSRF guard)."""
+    sec_fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
+    if sec_fetch_site and sec_fetch_site not in {"same-origin", "same-site", "none"}:
+        raise ForbiddenError("Cross-site demo login request rejected")
+    origin = request.headers.get("origin", "").strip()
+    if origin:
+        if origin.lower() == "null":
+            if sec_fetch_site != "same-origin":
+                raise ForbiddenError("Null-origin demo login request rejected")
+            return
+        origin_host = urlsplit(origin).netloc.lower()
+        req_host = (request.headers.get("host") or request.url.netloc).lower()
+        if not origin_host or origin_host != req_host:
+            raise ForbiddenError("Cross-origin demo login request rejected")
+
+
+def _codi_scan_instruction_html() -> str:
+    return (
+        "<p class='tavi-note'><strong>Cómo pagarlo:</strong> abre tu app bancaria "
+        "(ej. <strong>BBVA → CoDi® → Pagar / Leer QR</strong>) y escanea este código desde "
+        "ahí. No uses la cámara normal del celular, porque iOS/Android puede confundir los "
+        "dígitos del código CoDi con un número telefónico.</p>"
+    )
+
+
+def _safe_return_target(raw_target: str, *, fallback: str) -> str:
+    if not raw_target or "\\" in raw_target or "\r" in raw_target or "\n" in raw_target:
+        return fallback
+    parsed = urlsplit(raw_target)
+    if parsed.scheme or parsed.netloc or parsed.query or parsed.fragment:
+        return fallback
+    if not _SAFE_RETURN_PATH_RE.fullmatch(parsed.path):
+        return fallback
+    return parsed.path
+
+
+def build_approve_router(
+    identity: IdentityService,
+    orders: OrderService,
+    *,
+    issuance: IssuancePort | None = None,
+    enable_demo_login: bool = False,
+    pilot_origin: str | None = None,
+    secure_cookies: bool = False,
+) -> APIRouter:
+    router = APIRouter()
+
+    @router.get("/login", response_class=HTMLResponse)
+    def login_page(request: Request, draft_ref: str = Query(default="")) -> HTMLResponse:
+        demo_section = ""
+        if enable_demo_login:
+            escaped_ref = html.escape(draft_ref)
+            demo_section = (
+                "<section class='tavi-card tavi-stack'>"
+                "<h2 class='tavi-h2'>Acceso de evaluación (datos sintéticos)</h2>"
+                "<p class='tavi-note tavi-mt0'>Entorno de demostración acotado para "
+                "probar ambos roles sin dinero real.</p>"
+                "<div class='tavi-btn-row'>"
+                "<form method='post' action='/login/demo'>"
+                f"<input type='hidden' name='draft_ref' value='{escaped_ref}'/>"
+                "<input type='hidden' name='profile' value='owner'/>"
+                "<button class='tavi-btn tavi-btn-primary' type='submit'>"
+                "Entrar como Dueña · Obrador A</button>"
+                "</form>"
+                "<form method='post' action='/login/demo'>"
+                f"<input type='hidden' name='draft_ref' value='{escaped_ref}'/>"
+                "<input type='hidden' name='profile' value='kitchen'/>"
+                "<button class='tavi-btn tavi-btn-outline' type='submit'>"
+                "Entrar como Cocina · Obrador A</button>"
+                "</form>"
+                "</div>"
+                "</section>"
+            )
+
+        access_section = (
+            "<p><strong>Continuar con Google (OpenID Connect)</strong> — configurar credenciales "
+            "OIDC en despliegue productivo.</p>"
+        )
+        if pilot_origin is not None and pilot_origin == http_origin(str(request.url)):
+            escaped_ref = html.escape(draft_ref)
+            access_section = (
+                "<form method='post' action='/login/pilot' class='tavi-stack'>"
+                f"<input type='hidden' name='draft_ref' value='{escaped_ref}'/>"
+                "<label for='pilot-code'>Código privado de acceso</label>"
+                "<input type='password' id='pilot-code' name='code' "
+                "autocomplete='off' spellcheck='false' required/>"
+                "<button class='tavi-btn tavi-btn-primary' type='submit'>Entrar</button>"
+                "</form>"
+                "<p class='tavi-note'>Usa una ventana o un perfil separado para cada rol.</p>"
+            )
+        elif pilot_origin is not None:
+            access_section = "<p>Abre la dirección privada configurada para este piloto.</p>"
+        content = (
+            "<section class='tavi-card tavi-stack'>"
+            "<h1 class='tavi-title'>Inicia sesión en TAVI</h1>"
+            "<p class='tavi-lead'>TAVI conserva tu borrador al regresar del inicio de sesión "
+            "sin exponer datos del pedido en la URL.</p>"
+            f"{access_section}"
+            "</section>"
+            f"{demo_section}"
+            "<a class='tavi-btn tavi-btn-outline' href='/simulador'>"
+            "Ver simulador interactivo sin iniciar sesión</a>"
+        )
+        body = render_page(
+            title="TAVI · Iniciar sesión",
+            body_html=content,
+            header_right_html="<a class='tavi-nav-link' href='/'>Inicio</a>",
+            footer_html=render_tagline_html(),
+        )
+        return HTMLResponse(content=body, status_code=200)
+
+    @router.post("/login/pilot", response_class=RedirectResponse)
+    def login_pilot_submit(
+        request: Request,
+        code: str = Form(default=""),
+        draft_ref: str = Form(default=""),
+    ) -> RedirectResponse:
+        if pilot_origin is None:
+            raise ForbiddenError("El acceso privado está deshabilitado")
+        if (
+            http_origin(str(request.url)) != pilot_origin
+            or request.headers.get("origin") != pilot_origin
+        ):
+            raise ForbiddenError("El formulario debe enviarse desde TAVI")
+        prior_cookie = request.cookies.get(SESSION_COOKIE_NAME)
+        if prior_cookie:
+            try:
+                identity.authenticate_web_session(prior_cookie)
+            except UnauthorizedError:
+                pass
+            else:
+                raise ForbiddenError("Cierra la sesión actual o utiliza otro perfil del navegador")
+
+        raw_session, role = identity.redeem_pilot_access_code(code.strip())
+        target = "/chat" if role == "owner" else "/cocina"
+        cleaned_ref = draft_ref.strip()
+        if role == "owner" and _DRAFT_REF_RE.fullmatch(cleaned_ref):
+            target = f"/login/return?draft_ref={quote(cleaned_ref, safe='')}"
+        response = RedirectResponse(url=target, status_code=303)
+        response.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=raw_session,
+            httponly=True,
+            samesite="lax",
+            secure=secure_cookies,
+        )
+        return response
+
+    @router.post("/login/demo", response_class=RedirectResponse)
+    def login_demo_submit(
+        request: Request,
+        profile: str = Form(default="owner"),
+        draft_ref: str = Form(default=""),
+    ) -> RedirectResponse:
+        if not enable_demo_login:
+            raise ForbiddenError("Demo login is disabled in this environment")
+        _enforce_same_origin_post(request)
+        if profile not in {"owner", "kitchen"}:
+            raise ValidationError("Demo profile must be 'owner' or 'kitchen'")
+
+        prior_cookie = request.cookies.get(SESSION_COOKIE_NAME)
+        if prior_cookie:
+            try:
+                prior_actor, _ = identity.authenticate_web_session(prior_cookie)
+                identity.revoke_web_session(actor=prior_actor)
+            except (UnauthorizedError, ForbiddenError):
+                pass
+
+        person_id = "duena-ficticia" if profile == "owner" else "ayudante-ficticio"
+        _, raw_session, _ = identity.create_web_session(shop_id="obrador-A", person_id=person_id)
+
+        cleaned_ref = draft_ref.strip()
+        if cleaned_ref and _DRAFT_REF_RE.fullmatch(cleaned_ref):
+            target = f"/login/return?draft_ref={quote(cleaned_ref, safe='')}"
+        else:
+            target = "/chat" if profile == "owner" else "/cocina"
+
+        response = RedirectResponse(url=target, status_code=303)
+        response.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=raw_session,
+            httponly=True,
+            samesite="lax",
+            secure=secure_cookies,
+        )
+        return response
+
+    @router.get("/approve/{request_id}", response_class=HTMLResponse, response_model=None)
+    def view_approval_screen(request: Request, request_id: str) -> HTMLResponse | RedirectResponse:
+        try:
+            actor, csrf_token = authenticate_bearer_or_web(
+                request,
+                identity,
+                require_web_session=True,
+                require_csrf=False,
+            )
+        except UnauthorizedError:
+            if not _REQUEST_ID_RE.fullmatch(request_id):
+                raise NotFoundError("Payment request not found") from None
+            bound_shop_id = identity.resolve_payment_request_shop_id(request_id)
+            draft_ref = identity.save_pending_login_draft(
+                order_id=None,
+                shop_id=bound_shop_id,
+                payload={"redirect_to": f"/approve/{request_id}", "request_id": request_id},
+            )
+            return RedirectResponse(url=f"/login?draft_ref={draft_ref}", status_code=303)
+
+        summary = orders.get_payment_request_summary(actor=actor, request_id=request_id)
+
+        amount_mxn = cents_to_mxn_decimal(int(summary["amount_cents"]))
+        escaped_req_id = html.escape(request_id, quote=True)
+        existing_qr_id = summary.get("provider_qr_id")
+        existing_qr_string = summary.get("provider_qr_string")
+
+        if isinstance(existing_qr_id, str) and isinstance(existing_qr_string, str):
+            is_ready = bool(summary.get("ready_to_prepare"))
+            qr_uri = render_qr_data_uri(existing_qr_string)
+            status_pill = (
+                "<span class='tavi-pill tavi-pill-verified'>"
+                "Anticipo confirmado · Listo para preparar</span>"
+                if is_ready
+                else "<span class='tavi-pill tavi-pill-pending'>Esperando anticipo</span>"
+            )
+            status_note = (
+                "<p class='tavi-m0'><strong>¡Pago verificado por Pey!</strong> Este pedido ya "
+                "está listo para preparar en Vista Cocina.</p>"
+                if is_ready
+                else (
+                    "<p class='tavi-m0'><strong>Ahora sí ya puedes compartir este código QR "
+                    "con tu cliente.</strong> Cuando el banco confirme el abono, TAVI "
+                    "actualizará tu chat y Vista Cocina automáticamente.</p>"
+                )
+            )
+            content = (
+                "<section class='tavi-card tavi-stack'>"
+                "<h1 class='tavi-title'>QR CoDi emitido</h1>"
+                "<dl class='tavi-kv'>"
+                "<dt>Pedido</dt>"
+                f"<dd><strong>{html.escape(str(summary['reference']))}</strong> · "
+                f"{html.escape(str(summary['product']))}</dd>"
+                "<dt>Importe</dt>"
+                f"<dd class='tavi-amount'><strong>MXN {amount_mxn}</strong></dd>"
+                "<dt>Destino</dt>"
+                f"<dd class='tavi-amount'>{html.escape(str(summary['masked_destination']))}</dd>"
+                "</dl>"
+                "</section>"
+                "<div class='tavi-qr-box'>"
+                f"<img src='{qr_uri}' alt='Código QR CoDi' width='240' height='240'/>"
+                f"{status_pill}"
+                f"{status_note}"
+                f"{_codi_scan_instruction_html()}"
+                f"<p class='tavi-note'>QR emitido: "
+                f"<code>{html.escape(existing_qr_id)}</code></p>"
+                "</div>"
+                "<div class='tavi-btn-row'>"
+                f"<a class='tavi-btn tavi-btn-primary' "
+                f"href='/chat?approved_req={escaped_req_id}'>← Volver al chat de TAVI</a>"
+                f"<a class='tavi-btn tavi-btn-outline' href='/approve/{escaped_req_id}'>"
+                "Actualizar estado del pago</a>"
+                "<a class='tavi-btn tavi-btn-outline' href='/panel'>Panel del negocio</a>"
+                "</div>"
+            )
+            body = render_page(
+                title="TAVI · QR CoDi emitido",
+                body_html=content,
+                header_right_html=(
+                    f"<a class='tavi-nav-link' href='/chat?approved_req={escaped_req_id}'>"
+                    "← Volver al chat</a>"
+                ),
+            )
+            return HTMLResponse(content=body, status_code=200)
+
+        content = (
+            "<section class='tavi-card tavi-stack'>"
+            "<h1 class='tavi-title'>Confirmar solicitud de anticipo</h1>"
+            "<dl class='tavi-kv'>"
+            "<dt>Pedido</dt>"
+            f"<dd><strong>{html.escape(str(summary['reference']))}</strong> "
+            f"(versión {int(summary['order_revision'])})</dd>"
+            "<dt>Producto</dt>"
+            f"<dd>{html.escape(str(summary['product']))}</dd>"
+            "<dt>Importe</dt>"
+            f"<dd class='tavi-amount'><strong>MXN {amount_mxn}</strong></dd>"
+            "<dt>Destino</dt>"
+            f"<dd class='tavi-amount'>{html.escape(str(summary['masked_destination']))}</dd>"
+            "<dt>Vigencia</dt>"
+            f"<dd class='tavi-amount'>{int(summary['expiration_seconds'])} segundos</dd>"
+            "</dl>"
+            f"<form method='post' action='/approve/{escaped_req_id}'>"
+            f"<input type='hidden' name='csrf_token' value='{html.escape(csrf_token or '')}'/>"
+            f"<button class='tavi-btn tavi-btn-primary' type='submit'>"
+            f"{ICON_QR} Aprobar emisión de QR</button>"
+            "</form>"
+            "<a class='tavi-btn tavi-btn-outline' href='/chat'>← Cancelar y volver al chat</a>"
+            "<p class='tavi-note'>TAVI nunca retiene dinero. Tu cliente autorizará el pago "
+            "directamente en su banco vía CoDi.</p>"
+            "</section>"
+        )
+        body = render_page(
+            title="TAVI · Confirmar emisión",
+            body_html=content,
+            header_right_html=(
+                "<div class='tavi-header-actions'>"
+                "<a class='tavi-nav-link' href='/chat'>← Volver al chat</a>"
+                f"<span class='tavi-pill tavi-pill-pending'>{ICON_SHIELD} CSRF</span>"
+                "</div>"
+            ),
+        )
+        return HTMLResponse(content=body, status_code=200)
+
+    @router.post("/approve/{request_id}", response_class=HTMLResponse)
+    def submit_approval_screen(
+        request: Request,
+        request_id: str,
+        csrf_token: str = Form(default=""),
+    ) -> HTMLResponse:
+        actor, _ = authenticate_bearer_or_web(
+            request,
+            identity,
+            require_web_session=True,
+            require_csrf=True,
+            form_csrf_token=csrf_token,
+        )
+        escaped_req_id = html.escape(request_id, quote=True)
+        if issuance is not None:
+            attempt = issuance.approve_and_issue(actor=actor, payment_request_id=request_id)
+            amount_mxn = cents_to_mxn_decimal(attempt.amount_cents)
+            if attempt.provider_qr_id and attempt.provider_qr_string:
+                qr_uri = render_qr_data_uri(attempt.provider_qr_string)
+                qr_info = (
+                    "<div class='tavi-qr-box'>"
+                    f"<img src='{qr_uri}' alt='Código QR CoDi' width='240' height='240'/>"
+                    "<span class='tavi-pill tavi-pill-pending'>Esperando anticipo</span>"
+                    "<p class='tavi-m0'><strong>Ahora sí ya puedes compartir este código QR con "
+                    "tu cliente.</strong> Cuando el banco confirme el abono, TAVI avisará en tu "
+                    "chat y actualizará cocina.</p>"
+                    f"{_codi_scan_instruction_html()}"
+                    f"<p class='tavi-note'>QR emitido: "
+                    f"<code>{html.escape(attempt.provider_qr_id)}</code></p>"
+                    "</div>"
+                )
+            else:
+                qr_info = (
+                    "<div class='tavi-card'>"
+                    "<span class='tavi-pill tavi-pill-review'>Emisión incierta</span>"
+                    "</div>"
+                )
+            content = (
+                "<section class='tavi-card tavi-stack'>"
+                "<h1 class='tavi-title'>Aprobación registrada</h1>"
+                "<dl class='tavi-kv'>"
+                "<dt>Intento</dt>"
+                f"<dd><code>{html.escape(attempt.id)}</code></dd>"
+                "<dt>Importe</dt>"
+                f"<dd class='tavi-amount'><strong>MXN {amount_mxn}</strong></dd>"
+                "</dl>"
+                "</section>"
+                f"{qr_info}"
+                "<div class='tavi-btn-row'>"
+                f"<a class='tavi-btn tavi-btn-primary' "
+                f"href='/chat?approved_req={escaped_req_id}'>← Volver al chat de TAVI</a>"
+                f"<a class='tavi-btn tavi-btn-outline' href='/approve/{escaped_req_id}'>"
+                "Actualizar estado del pago</a>"
+                "<a class='tavi-btn tavi-btn-outline' href='/panel'>Volver al panel del negocio</a>"
+                "</div>"
+            )
+            body = render_page(
+                title="TAVI · Emisión aprobada",
+                body_html=content,
+                header_right_html=(
+                    f"<a class='tavi-nav-link' href='/chat?approved_req={escaped_req_id}'>"
+                    "← Volver al chat</a>"
+                ),
+            )
+            return HTMLResponse(content=body, status_code=200)
+
+        approval = orders.approve_payment_request(actor=actor, payment_request_id=request_id)
+        amount_mxn = cents_to_mxn_decimal(approval.amount_cents)
+        content = (
+            "<section class='tavi-card tavi-stack'>"
+            "<h1 class='tavi-title'>Aprobación registrada</h1>"
+            "<dl class='tavi-kv'>"
+            "<dt>Aprobación</dt>"
+            f"<dd><code>{html.escape(approval.id)}</code></dd>"
+            "<dt>Importe</dt>"
+            f"<dd class='tavi-amount'>MXN {amount_mxn}</dd>"
+            "<dt>Versión</dt>"
+            f"<dd>{approval.order_revision}</dd>"
+            "</dl>"
+            "</section>"
+        )
+        body = render_page(
+            title="TAVI · Emisión aprobada",
+            body_html=content,
+            header_right_html="<a class='tavi-nav-link' href='/panel'>Panel</a>",
+        )
+        return HTMLResponse(content=body, status_code=200)
+
+    @router.get("/login/return", response_class=RedirectResponse)
+    def login_return(request: Request, draft_ref: str) -> RedirectResponse:
+        actor, _ = authenticate_bearer_or_web(
+            request,
+            identity,
+            require_web_session=True,
+            require_csrf=False,
+        )
+        fallback = "/panel" if actor.role == "owner" else "/cocina"
+        try:
+            restored = identity.consume_pending_login_draft(actor=actor, opaque_ref=draft_ref)
+        except NotFoundError:
+            return RedirectResponse(url=fallback, status_code=303)
+        raw_target = str(restored["payload"].get("redirect_to", fallback))
+        target = _safe_return_target(raw_target, fallback=fallback)
+        return RedirectResponse(url=target, status_code=303)
+
+    return router

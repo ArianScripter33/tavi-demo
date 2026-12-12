@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "case_id": "dos_anticipos_mxn",
+  "environment": "synthetic_offline",
+  "currency": "MXN",
+  "actors": [
+    {"id": "duena-ficticia", "shop": "obrador-A", "role": "owner"},
+    {"id": "ayudante-ficticio", "shop": "obrador-A", "role": "kitchen", "assigned_orders": ["A17"]},
+    {"id": "duena-control", "shop": "obrador-B", "role": "owner"}
+  ],
+  "orders": [
+    {"id": "A17", "shop": "obrador-A", "customer_alias": "Ana", "product": "Pastel de chocolate", "total_cents": 70000, "deposit_cents": 35000, "revision": 1},
+    {"id": "B18", "shop": "obrador-A", "customer_alias": "Luis", "product": "Pastel de vainilla", "total_cents": 70000, "deposit_cents": 35000, "revision": 1}
+  ],
+  "requests": [
+    {"order": "A17", "revision": 1, "provider_qr": "qr-sintetico-ana", "receiving_account": "cuenta-ficticia-A"},
+    {"order": "B18", "revision": 1, "provider_qr": "qr-sintetico-luis", "receiving_account": "cuenta-ficticia-A"}
+  ],
+  "provider_facts": [
+    {"transaction": "abono-sintetico-1", "provider_qr": "qr-sintetico-ana", "receiving_account": "cuenta-ficticia-A", "amount_cents": 35000, "currency": "MXN", "status": "PAID"},
+    {"transaction": "abono-sintetico-2", "provider_qr": "qr-sintetico-ana", "receiving_account": "cuenta-ficticia-A", "amount_cents": 35000, "currency": "MXN", "status": "PAID"}
+  ],
+  "events_in_order": [
+    {"source": "webhook", "delivery": "entrega-sintetica-1", "transaction": "abono-sintetico-1"},
+    {"source": "webhook", "delivery": "entrega-sintetica-1", "transaction": "abono-sintetico-1"},
+    {"source": "provider_lookup", "transaction": "abono-sintetico-1"},
+    {"source": "webhook", "delivery": "entrega-sintetica-2", "transaction": "abono-sintetico-2"}
+  ],
+  "expected_after_each_event": [
+    {"distinct_receipts": 1, "applications": 1, "release_effects": 1, "in_review": []},
+    {"distinct_receipts": 1, "applications": 1, "release_effects": 1, "in_review": []},
+    {"distinct_receipts": 1, "applications": 1, "release_effects": 1, "in_review": []},
+    {"distinct_receipts": 2, "applications": 1, "release_effects": 1, "in_review": ["abono-sintetico-2"]}
+  ],
+  "expected_order_state": {
+    "A17": {"deposit_applied_cents": 35000, "remaining_order_balance_cents": 35000, "ready_to_prepare": true},
+    "B18": {"deposit_applied_cents": 0, "remaining_order_balance_cents": 70000, "ready_to_prepare": false}
+  },
+  "expected_visible_orders": {
+    "duena-ficticia": ["A17", "B18"],
+    "ayudante-ficticio": ["A17"],
+    "duena-control": []
+  }
+}

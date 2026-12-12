@@ -1,0 +1,74 @@
+[importlinter]
+root_package = tavi
+include_external_packages = True
+
+[importlinter:contract:mcp_isolation]
+name = MCP surface must never import Pey credentials, reconciliation, DB, or HTTP clients
+type = forbidden
+source_modules =
+    tavi.mcp
+forbidden_modules =
+    tavi.pey
+    tavi.reconciliation
+    tavi.db
+    psycopg
+    httpx
+    standardwebhooks
+
+[importlinter:contract:kitchen_web_isolation]
+name = Kitchen web views must never import Pey adapter or reconciliation worker
+type = forbidden
+source_modules =
+    tavi.web.kitchen
+forbidden_modules =
+    tavi.pey
+    tavi.reconciliation
+
+[importlinter:contract:domain_purity]
+name = Domain layer must stay pure without DB, HTTP, or framework dependencies
+type = forbidden
+source_modules =
+    tavi.domain
+forbidden_modules =
+    tavi.db
+    tavi.pey
+    tavi.web
+    tavi.mcp
+    tavi.whatsapp
+    psycopg
+    httpx
+    fastapi
+    standardwebhooks
+
+[importlinter:contract:production_never_imports_tests]
+name = Production package must never import test doubles or fixtures
+type = forbidden
+source_modules =
+    tavi
+forbidden_modules =
+    tests
+
+[importlinter:contract:pey_edge_exclusivity]
+name = Only Pey adapter and web bootstrap may touch httpx or standardwebhooks
+type = forbidden
+source_modules =
+    tavi.orders
+    tavi.identity
+    tavi.web.approve
+    tavi.web.kitchen
+    tavi.mcp
+forbidden_modules =
+    httpx
+    standardwebhooks
+
+[importlinter:contract:whatsapp_isolation]
+name = WhatsApp adapter must never import Pey credentials, issuance, or reconciliation
+type = forbidden
+source_modules =
+    tavi.whatsapp
+    tavi.web.whatsapp
+forbidden_modules =
+    tavi.pey
+    tavi.reconciliation
+    tavi.requests
+    standardwebhooks

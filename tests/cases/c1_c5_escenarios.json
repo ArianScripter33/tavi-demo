@@ -1,0 +1,430 @@
+{
+  "schema_version": 1,
+  "catalog_id": "tavi_c1_c5_synthetic_scenarios",
+  "environment": "synthetic_offline",
+  "currency": "MXN",
+  "base_case_file": "anticipos_iguales.json",
+  "offline_criteria_covered": ["C1", "C2", "C3", "C4", "C5"],
+  "excluded_from_offline": {
+    "C6": "Requiere cuenta receptora habilitada en Pey, sesión productiva autorizada y evidencia externa real."
+  },
+  "scenarios": [
+    {
+      "id": "c1_two_equal_deposits_only_a_released",
+      "acceptance_criteria": ["C1"],
+      "slice_target": 4,
+      "title": "Dos anticipos iguales de MXN 350; solo el pedido A17 pasa a listo para preparar y persiste tras reinicio",
+      "preconditions": {
+        "base_case": "dos_anticipos_mxn",
+        "shop": "obrador-A",
+        "orders": [
+          {"id": "A17", "customer_alias": "Ana", "total_cents": 70000, "deposit_cents": 35000, "revision": 1},
+          {"id": "B18", "customer_alias": "Luis", "total_cents": 70000, "deposit_cents": 35000, "revision": 1}
+        ]
+      },
+      "actions": [
+        {"step": "reconcile_verified_payment", "transaction": "abono-sintetico-1", "provider_qr": "qr-sintetico-ana", "amount_cents": 35000},
+        {"step": "restart_services"},
+        {"step": "query_surfaces", "surfaces": ["web_kitchen", "mcp_owner", "mcp_kitchen"]}
+      ],
+      "expected": {
+        "order_A17": {
+          "deposit_applied_cents": 35000,
+          "remaining_order_balance_cents": 35000,
+          "ready_to_prepare": true
+        },
+        "order_B18": {
+          "deposit_applied_cents": 0,
+          "remaining_order_balance_cents": 70000,
+          "ready_to_prepare": false
+        },
+        "web_and_mcp_agree_after_restart": true,
+        "visible_orders": {
+          "duena-ficticia": ["A17", "B18"],
+          "ayudante-ficticio": ["A17"]
+        }
+      }
+    },
+    {
+      "id": "c1_concurrent_edit_version_conflict_both_orders",
+      "acceptance_criteria": ["C1"],
+      "slice_target": 1,
+      "title": "Dos conexiones SQL leen revisión 1; teléfono y laptop compiten en ambos órdenes de commit",
+      "preconditions": {
+        "shop": "obrador-A",
+        "order_id": "A17",
+        "initial_revision": 1,
+        "approved_revision": 1,
+        "clients": ["chat_phone", "laptop"]
+      },
+      "actions": [
+        {"step": "read_both_connections", "expected_revision": 1},
+        {"step": "concurrent_patch_with_if_match", "commit_orders": [["chat_phone", "laptop"], ["laptop", "chat_phone"]]}
+      ],
+      "expected": {
+        "winners_per_order": 1,
+        "winner_new_revision": 2,
+        "loser_http_status": 412,
+        "loser_proposal_preserved": true,
+        "approval_invalidated": true
+      }
+    },
+    {
+      "id": "c2_idempotent_retry_same_key_same_payload",
+      "acceptance_criteria": ["C2"],
+      "slice_target": 1,
+      "title": "Doble clic o reintento tras pérdida de respuesta con misma clave y mismo contenido",
+      "preconditions": {
+        "shop": "obrador-A",
+        "order_id": "A17",
+        "revision": 1,
+        "deposit_cents": 35000,
+        "idempotency_key": "idem-sintetica-req-001"
+      },
+      "actions": [
+        {"step": "create_payment_request", "idempotency_key": "idem-sintetica-req-001", "deposit_cents": 35000},
+        {"step": "create_payment_request", "idempotency_key": "idem-sintetica-req-001", "deposit_cents": 35000}
+      ],
+      "expected": {
+        "same_resource_id_returned": true,
+        "active_drafts_count": 1,
+        "http_status": 200
+      }
+    },
+    {
+      "id": "c2_idempotency_key_conflict_different_payload",
+      "acceptance_criteria": ["C2"],
+      "slice_target": 1,
+      "title": "Misma clave de idempotencia con contenido distinto devuelve conflicto 409",
+      "preconditions": {
+        "shop": "obrador-A",
+        "order_id": "A17",
+        "revision": 1,
+        "idempotency_key": "idem-sintetica-req-002"
+      },
+      "actions": [
+        {"step": "create_payment_request", "idempotency_key": "idem-sintetica-req-002", "deposit_cents": 35000},
+        {"step": "create_payment_request", "idempotency_key": "idem-sintetica-req-002", "deposit_cents": 40000}
+      ],
+      "expected": {
+        "second_call_http_status": 409,
+        "mutations_on_conflict": 0,
+        "active_drafts_count": 1
+      }
+    },
+    {
+      "id": "c2_different_keys_same_order_revision_deposit",
+      "acceptance_criteria": ["C2"],
+      "slice_target": 1,
+      "title": "Dos clientes con claves distintas preparan el mismo anticipo de A17; B18 por el mismo monto queda independiente",
+      "preconditions": {
+        "shop": "obrador-A",
+        "orders": [
+          {"id": "A17", "revision": 1, "deposit_cents": 35000},
+          {"id": "B18", "revision": 1, "deposit_cents": 35000}
+        ]
+      },
+      "actions": [
+        {"step": "create_payment_request", "order_id": "A17", "revision": 1, "purpose": "deposit", "idempotency_key": "idem-a17-cli-1"},
+        {"step": "create_payment_request", "order_id": "A17", "revision": 1, "purpose": "deposit", "idempotency_key": "idem-a17-cli-2"},
+        {"step": "create_payment_request", "order_id": "B18", "revision": 1, "purpose": "deposit", "idempotency_key": "idem-b18-cli-1"}
+      ],
+      "expected": {
+        "active_drafts_for_A17_rev1": 1,
+        "active_drafts_for_B18_rev1": 1,
+        "A17_and_B18_distinct_requests": true
+      }
+    },
+    {
+      "id": "c2_duplicate_webhook_and_polling_and_second_tx_same_qr",
+      "acceptance_criteria": ["C2"],
+      "slice_target": 3,
+      "title": "Webhook duplicado, consulta de recuperación y segundo abono distinto sobre el mismo QR",
+      "preconditions": {
+        "shop": "obrador-A",
+        "order_id": "A17",
+        "provider_qr": "qr-sintetico-ana",
+        "deposit_cents": 35000
+      },
+      "actions": [
+        {"step": "webhook_delivery", "delivery": "entrega-sintetica-1", "transaction": "abono-sintetico-1", "amount_cents": 35000},
+        {"step": "webhook_delivery", "delivery": "entrega-sintetica-1", "transaction": "abono-sintetico-1", "amount_cents": 35000},
+        {"step": "provider_lookup", "transaction": "abono-sintetico-1", "amount_cents": 35000},
+        {"step": "webhook_delivery", "delivery": "entrega-sintetica-2", "transaction": "abono-sintetico-2", "amount_cents": 35000}
+      ],
+      "expected": {
+        "distinct_receipts": 2,
+        "applications": 1,
+        "release_effects": 1,
+        "in_review": ["abono-sintetico-2"],
+        "order_A17_ready_to_prepare": true
+      }
+    },
+    {
+      "id": "c3_invalid_webhook_signature_rejected",
+      "acceptance_criteria": ["C3"],
+      "slice_target": 3,
+      "title": "Webhook con firma Standard Webhooks inválida rechazado antes de confiar en IDs",
+      "preconditions": {
+        "shop": "obrador-A",
+        "order_id": "A17",
+        "provider_qr": "qr-sintetico-ana"
+      },
+      "actions": [
+        {"step": "webhook_delivery", "delivery": "entrega-firma-invalida-1", "signature_valid": false, "amount_cents": 35000}
+      ],
+      "expected": {
+        "accepted": false,
+        "applications": 0,
+        "release_effects": 0,
+        "order_A17_ready_to_prepare": false
+      }
+    },
+    {
+      "id": "c3_stale_webhook_timestamp_rejected",
+      "acceptance_criteria": ["C3"],
+      "slice_target": 3,
+      "title": "Webhook con marca de tiempo fuera de ventana de tolerancia rechazado",
+      "preconditions": {
+        "shop": "obrador-A",
+        "order_id": "A17",
+        "provider_qr": "qr-sintetico-ana",
+        "tolerance_seconds": 300
+      },
+      "actions": [
+        {"step": "webhook_delivery", "delivery": "entrega-reloj-viejo-1", "timestamp_skew_seconds": 900, "amount_cents": 35000}
+      ],
+      "expected": {
+        "accepted": false,
+        "applications": 0,
+        "release_effects": 0,
+        "order_A17_ready_to_prepare": false
+      }
+    },
+    {
+      "id": "c3_wrong_receiving_account_in_review",
+      "acceptance_criteria": ["C3"],
+      "slice_target": 3,
+      "title": "Abono con cuenta destino discordante no libera el pedido y pasa a revisión",
+      "preconditions": {
+        "shop": "obrador-A",
+        "order_id": "A17",
+        "expected_receiving_account": "cuenta-ficticia-A",
+        "deposit_cents": 35000
+      },
+      "actions": [
+        {"step": "reconcile_provider_fact", "transaction": "abono-cuenta-erronea-1", "receiving_account": "cuenta-discordante-X", "amount_cents": 35000}
+      ],
+      "expected": {
+        "applications": 0,
+        "release_effects": 0,
+        "in_review": ["abono-cuenta-erronea-1"],
+        "order_A17_ready_to_prepare": false
+      }
+    },
+    {
+      "id": "c3_mismatched_amount_partial_and_overpay_in_review",
+      "acceptance_criteria": ["C3"],
+      "slice_target": 3,
+      "title": "Abono parcial de MXN 200 o sobrepago de MXN 400 frente a MXN 350 no libera y queda en revisión",
+      "preconditions": {
+        "shop": "obrador-A",
+        "order_id": "A17",
+        "expected_deposit_cents": 35000,
+        "expected_receiving_account": "cuenta-ficticia-A"
+      },
+      "actions": [
+        {"step": "reconcile_provider_fact", "transaction": "abono-parcial-1", "amount_cents": 20000},
+        {"step": "reconcile_provider_fact", "transaction": "abono-exceso-1", "amount_cents": 40000}
+      ],
+      "expected": {
+        "distinct_receipts": 2,
+        "applications": 0,
+        "release_effects": 0,
+        "in_review": ["abono-parcial-1", "abono-exceso-1"],
+        "order_A17_ready_to_prepare": false
+      }
+    },
+    {
+      "id": "c3_non_authoritative_signals_keep_waiting",
+      "acceptance_criteria": ["C3"],
+      "slice_target": 4,
+      "title": "Retorno del navegador, silencio o mensaje «ya pagué» mantienen la espera sin liberar",
+      "preconditions": {
+        "shop": "obrador-A",
+        "order_id": "A17",
+        "request_state": "awaiting_payment"
+      },
+      "actions": [
+        {"step": "browser_return_from_checkout"},
+        {"step": "wait_without_provider_evidence"},
+        {"step": "chat_message", "text": "ya pagué"}
+      ],
+      "expected": {
+        "request_state": "awaiting_payment",
+        "applications": 0,
+        "release_effects": 0,
+        "order_A17_ready_to_prepare": false
+      }
+    },
+    {
+      "id": "c3_edit_invalidates_approval_and_late_payment_on_superseded_revision",
+      "acceptance_criteria": ["C3"],
+      "slice_target": 3,
+      "title": "Cambio de importe invalida aprobación previa y pago tardío en versión sustituida queda en revisión",
+      "preconditions": {
+        "shop": "obrador-A",
+        "order_id": "A17",
+        "initial_revision": 1,
+        "initial_deposit_cents": 35000,
+        "updated_deposit_cents": 45000
+      },
+      "actions": [
+        {"step": "approve_revision", "revision": 1},
+        {"step": "edit_order_deposit", "if_match_revision": 1, "new_deposit_cents": 45000},
+        {"step": "late_verified_payment_on_old_qr", "transaction": "abono-tardio-rev1", "amount_cents": 35000}
+      ],
+      "expected": {
+        "new_revision": 2,
+        "previous_approval_invalidated": true,
+        "distinct_receipts": 1,
+        "applications": 0,
+        "release_effects": 0,
+        "in_review": ["abono-tardio-rev1"],
+        "order_A17_ready_to_prepare": false
+      }
+    },
+    {
+      "id": "c4_timeout_after_post_codi_qr_outcome_unknown",
+      "acceptance_criteria": ["C4"],
+      "slice_target": 2,
+      "title": "Timeout tras enviar POST /codi/qr marca emisión incierta y bloquea segundo POST automático",
+      "preconditions": {
+        "shop": "obrador-A",
+        "order_id": "A17",
+        "revision": 1,
+        "deposit_cents": 35000,
+        "approval_valid": true
+      },
+      "actions": [
+        {"step": "issue_qr_with_response_timeout"},
+        {"step": "retry_issue_without_reconciliation"}
+      ],
+      "expected": {
+        "request_state": "outcome_unknown",
+        "provider_post_calls": 1,
+        "automatic_second_post_blocked": true,
+        "requires_resolution_before_reissue": true
+      }
+    },
+    {
+      "id": "c4_transient_lookup_error_and_worker_crash_recovery",
+      "acceptance_criteria": ["C4"],
+      "slice_target": 3,
+      "title": "Errores transitorios 404/429/503, caída tras persistir y dos trabajadores concurrentes recuperan una sola aplicación",
+      "preconditions": {
+        "shop": "obrador-A",
+        "order_id": "A17",
+        "provider_qr": "qr-sintetico-ana",
+        "deposit_cents": 35000
+      },
+      "actions": [
+        {"step": "provider_lookup_transient_failures", "http_statuses": [404, 429, 503]},
+        {"step": "persist_inbox_event_then_crash_worker", "transaction": "abono-sintetico-1"},
+        {"step": "spawn_two_concurrent_workers_and_recover"},
+        {"step": "restart_and_compare_totals"}
+      ],
+      "expected": {
+        "distinct_receipts": 1,
+        "applications": 1,
+        "release_effects": 1,
+        "totals_match_before_and_after_restart": true,
+        "order_A17_ready_to_prepare": true
+      }
+    },
+    {
+      "id": "c5_role_and_shop_isolation_owner_kitchen_other_shop",
+      "acceptance_criteria": ["C5"],
+      "slice_target": 4,
+      "title": "Dueña ve A17 y B18, cocina ve solo A17 sin alias ni datos bancarios, otro comercio ve vacío y sin mensajes salientes",
+      "preconditions": {
+        "base_case": "dos_anticipos_mxn"
+      },
+      "actions": [
+        {"step": "list_and_get_orders", "actor": "duena-ficticia"},
+        {"step": "list_and_get_orders", "actor": "ayudante-ficticio"},
+        {"step": "list_and_get_orders", "actor": "duena-control", "target_order_probe": "A17"}
+      ],
+      "expected": {
+        "visible_orders": {
+          "duena-ficticia": ["A17", "B18"],
+          "ayudante-ficticio": ["A17"],
+          "duena-control": []
+        },
+        "other_shop_probe_denied": true,
+        "kitchen_forbidden_fields_absent": [
+          "customer_alias",
+          "bank_account_id",
+          "clabe",
+          "phone",
+          "payer_name",
+          "api_key",
+          "webhook_secret",
+          "review_details"
+        ],
+        "outbound_messages_sent": 0
+      }
+    },
+    {
+      "id": "c5_invitation_single_use_wrong_account_and_concurrent_redeem",
+      "acceptance_criteria": ["C5"],
+      "slice_target": 1,
+      "title": "Invitación de 24 h con secreto en huella: cuenta equivocada rechazada y dos canjes simultáneos crean máximo una pertenencia",
+      "preconditions": {
+        "shop": "obrador-A",
+        "inviter": "duena-ficticia",
+        "intended_recipient": "ayudante-ficticio",
+        "intruder": "cuenta-ajena-ficticia",
+        "role": "kitchen",
+        "ttl_hours": 24,
+        "secret_stored_as_hash": true
+      },
+      "actions": [
+        {"step": "redeem_invitation", "actor": "cuenta-ajena-ficticia"},
+        {"step": "concurrent_redeem_invitation", "actor": "ayudante-ficticio", "parallel_sessions": 2},
+        {"step": "redeem_invitation_again", "actor": "ayudante-ficticio"},
+        {"step": "open_public_discovery_link", "actor": "cuenta-ajena-ficticia"}
+      ],
+      "expected": {
+        "intruder_rejected": true,
+        "intruder_data_disclosed": false,
+        "memberships_created": 1,
+        "reuse_rejected": true,
+        "public_link_can_issue_or_join": false
+      }
+    },
+    {
+      "id": "c5_client_revocation_and_employee_offboarding_concurrency",
+      "acceptance_criteria": ["C5"],
+      "slice_target": 4,
+      "title": "Revocar un cliente bloquea lista/detalle/reintentos solo en ese cliente; baja del empleado revoca todos sus clientes atómicamente",
+      "preconditions": {
+        "shop": "obrador-A",
+        "actor": "ayudante-ficticio",
+        "clients": ["chat", "laptop"]
+      },
+      "actions": [
+        {"step": "revoke_client", "client": "chat"},
+        {"step": "query_and_retry_idempotent", "client": "chat"},
+        {"step": "query_orders", "client": "laptop"},
+        {"step": "offboard_employee_concurrent_with_edit", "actor": "ayudante-ficticio", "client": "laptop"}
+      ],
+      "expected": {
+        "revoked_client_blocked_on_list_detail_cache_retry": true,
+        "sibling_client_preserved_until_offboarding": true,
+        "offboarding_revokes_all_shop_clients": true,
+        "offboarding_and_edit_atomically_serialized": true
+      }
+    }
+  ]
+}
