@@ -659,6 +659,11 @@ class IdentityService:
         membership_id = f"mem_{uuid.uuid4().hex[:16]}"
         assigned_ref: str | None = None
 
+        access_code = f"tavi_pilot_{secrets.token_urlsafe(32)}"
+        session_id = f"web_{uuid.uuid4().hex[:16]}"
+        csrf_token = secrets.token_urlsafe(24)
+        expires_at = _now_utc() + timedelta(hours=1)
+
         with transaction(self._dsn) as conn:
             verified_role = self.lock_and_verify_actor(conn, actor)
             if verified_role != "owner":
@@ -700,6 +705,23 @@ class IdentityService:
 
             conn.execute(
                 """
+                INSERT INTO web_sessions (
+                    id, person_id, shop_id, session_token_hash, csrf_token, status, expires_at
+                )
+                VALUES (%s, %s, %s, %s, %s, 'pending', %s)
+                """,
+                (
+                    session_id,
+                    person_id,
+                    actor.shop_id,
+                    hash_secret(access_code),
+                    csrf_token,
+                    expires_at,
+                ),
+            )
+
+            conn.execute(
+                """
                 INSERT INTO audit_log (
                     shop_id, actor_person_id, action, resource_type, resource_id, details_json
                 )
@@ -713,19 +735,11 @@ class IdentityService:
                 ),
             )
 
-        client_grant_id, _ = self.grant_client(
-            shop_id=actor.shop_id,
-            person_id=person_id,
-            client_name=f"equipo-{clean_name[:28]}",
-            scopes=["orders:read"],
-        )
-        access_code = self.issue_pilot_access_code(shop_id=actor.shop_id, person_id=person_id)
         return {
             "person_id": person_id,
             "display_name": clean_name,
             "role": "kitchen",
             "assigned_reference": assigned_ref,
-            "client_grant_id": client_grant_id,
             "access_code": access_code,
         }
 
@@ -835,6 +849,14 @@ class IdentityService:
                 UPDATE web_sessions
                 SET status = 'revoked'
                 WHERE shop_id = %s AND person_id = %s AND status IN ('pending', 'active')
+                """,
+                (actor.shop_id, target_person_id),
+            )
+            conn.execute(
+                """
+                UPDATE whatsapp_channel_links
+                SET status = 'revoked', revoked_at = NOW()
+                WHERE shop_id = %s AND person_id = %s AND status = 'active'
                 """,
                 (actor.shop_id, target_person_id),
             )

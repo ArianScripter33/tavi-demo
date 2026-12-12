@@ -50,15 +50,17 @@ uv run tavi-demo-seed
 uv run tavi-server
 ```
 
-Superficies expuestas:
+Superficies expuestas (también verificables en vivo con datos sintéticos en `https://tavi-demo.onrender.com`):
 - `GET /healthz` — verificación de salud del servicio.
-- `GET /` — portada móvil con comparación de los anticipos de Ana y Luis.
-- `GET /simulador` — recorrido interactivo con pedidos y confirmación ficticios.
+- `GET /` — portada móvil con comparación de los anticipos de Ana y Luis y toggle cero-JS Vista Dueña / Vista Cocina.
+- `GET /simulador` — recorrido conversacional interactivo con las 6 verticales ganadoras DR-14 (repostería, uñas, técnico AC, fisioterapeuta, florería y estética canina).
+- `GET /demo` y `GET /ejemplo` — recorridos paso a paso en HTML puro (sin JavaScript ni permisos de cobro).
+- `GET /evidencia` — evidencia formal TLA+/TLC (`2,448` estados) y `6/6` contratos `import-linter`.
 - `GET /ficha` y `GET /.well-known/tavi-agent.json` — ficha inequívoca de descubrimiento para Muse, Codex o Claude.
-- `GET /ejemplo` — vista de ejemplo aislada con datos sintéticos (sin permisos de cobro).
+- `GET /login`, `GET /panel`, `POST /panel/helpers`, `GET /chat`, `GET /cocina`, `GET /onboarding-codi` y `GET/POST /approve/{id}` (QR o Push CoDi con CSRF y teléfono efímero).
 - `POST /mcp` — servidor MCP remoto (Streamable HTTP JSON-RPC 2.0) con las 4 herramientas cerradas (`create_order`, `create_payment_request`, `get_payment_status`, `list_orders`).
-- `GET` y `POST /callbacks/whatsapp` — adaptador opcional de WhatsApp Business Cloud API (`hub.challenge`, firma `X-Hub-Signature-256`, dedupe `wamid`, flujo sin autoaprobación y revocación por cliente).
-- `POST /callbacks/pey/{binding}` — con el adaptador habilitado, guarda el aviso firmado. El servidor inicia un trabajador que recupera pendientes y verifica la transacción antes de aplicar el abono.
+- `GET` y `POST /callbacks/whatsapp` — adaptador opcional de WhatsApp Business Cloud API (`hub.challenge`, firma `X-Hub-Signature-256`, filtro `phone_number_id`, dedupe `wamid`, flujo sin autoaprobación, alerta aislada a ayudantes y revocación inmediata).
+- `POST /callbacks/pey/{binding}` — con el adaptador habilitado, guarda el aviso firmado (`codi.qr.payment_received`, `codi.pn.payment_received`, `bank_account.updated`). El servidor inicia un trabajador que recupera pendientes y verifica la transacción antes de aplicar el abono (anticipo y saldo en `db/009`).
 
 ### Paso C · Conectar cliente MCP local (`stdio`)
 
@@ -84,15 +86,18 @@ el pedido equivocado.
    privado o REST.
 2. La aprobación de emisión ocurre exclusivamente en una pantalla web autenticada con protección
    CSRF y vínculo exacto al comercio, cuenta destino, importe, moneda y versión del pedido.
-3. Un adaptador aislado emite el QR CoDi en Pey con reserva atómica previa (`reserved -> in_flight`)
+3. Un adaptador aislado emite el QR CoDi (`POST /codi/qr`) o notificación Push CoDi (`POST /codi/pn`,
+   con celular efímero jamás persistido) en Pey con reserva atómica previa (`reserved -> in_flight`)
    para evitar duplicados o reemisiones a ciegas ante timeouts (`outcome_unknown`).
 4. El comprador autoriza el pago en su banco. TAVI nunca custodia fondos ni ejecuta débitos
    automáticos.
 5. Un trabajador de conciliación verifica la firma Standard Webhooks en bytes crudos, descarta datos
    bancarios del pagador, coteja la transacción mediante `GET /transaction/{id}` (y recuperación
-   paginada por `GET /transaction/codi/qr/{id}`) y libera únicamente el pedido correspondiente.
-6. La dueña consulta en su mismo chat qué pedido puede empezar y cocina consulta únicamente los
-   pedidos asignados bajo una proyección cerrada sin alias del cliente ni datos bancarios.
+   paginada por `GET /transaction/codi/qr/{id}`), soporta anticipo y saldo (`db/009`) y libera
+   únicamente el pedido correspondiente.
+6. La dueña consulta en su mismo chat qué pedido puede empezar y liquidez pendiente; cocina y la
+   alerta proactiva del ayudante muestran únicamente folio, producto y estado verificado sin alias
+   del cliente ni datos bancarios.
 
 **Rigor técnico.** La edición concurrente cuenta con modelo formal TLA+/TLC verificado (2,448
 estados distintos, 0 errores), pruebas reales con dos conexiones PostgreSQL 17, fuzzing por
@@ -107,13 +112,15 @@ MCP o la vista de cocina accedan a credenciales de Pey o al estado financiero.
    ```sh
    uv sync --locked --group dev
    uv run ruff check .
-   uv run mypy src tests
+   uv run ruff format --check .
+   uv run mypy src tests scripts
    uv run lint-imports
-   uv run pytest -v
+   uv run pytest -q
    ```
    El arnés levanta un clúster temporal de PostgreSQL 17 en loopback, bloquea cualquier conexión
-   saliente no-loopback (`tests/conftest.py`) y ejecuta las pruebas de contrato, concurrencia,
-   emisión, conciliación, journeys E2E, recuperación, propiedades Hypothesis y seguridad negativa.
+   saliente no-loopback (`tests/conftest.py`) y ejecuta `141` pruebas de contrato, concurrencia,
+   emisión QR/Push, conciliación (anticipo y saldo), journeys E2E, recuperación, propiedades
+   Hypothesis y seguridad negativa.
    La prueba de arranque e integración se puede repetir con
    `uv run pytest -q tests/journeys/test_runtime_and_bundle.py -k automatically`.
    Comprueba dos solicitudes de MXN 350, un aviso firmado de prueba, una sola aplicación y dos
@@ -135,20 +142,23 @@ MCP o la vista de cocina accedan a credenciales de Pey o al estado financiero.
      del mismo usuario conserva continuidad.
 
 4. **Operación productiva con Pey (`C6`):**
-   - El ensayo del 9 de diciembre registró un abono real de MXN 0.01 y lo dejó en revisión por
-     falta de evidencia de la cuenta receptora. Queda pendiente acreditar la aplicación al pedido
-     en producción. El video oficial debe mostrar el QR emitido por Pey, la autorización bancaria
-     del pagador y la transición verificada con el destino habilitado.
+   - El ensayo del 9 de diciembre registró un abono real de MXN 0.01 y lo dejó en revisión porque el
+     aviso de la cuenta de prueba llegó con `bankAccountId: null`. El 11 de diciembre el soporte de
+     Pey autorizó por escrito usar la cuenta de pruebas para la entrega; TAVI implementó la
+     correlación estricta por `externalMetadata.tavi_attempt_ref` bajo
+     `TAVI_PEY_ALLOW_TEST_ACCOUNT_NULL_ID=true`. El video oficial acredita el cobro real en
+     producción y la transición verificada de A17.
 
 ---
 
 ## 5. Declaración de componentes previos y de terceros
 
 ### Código original desarrollado para el hackatón
-- Todo el núcleo de dominio, migraciones PostgreSQL (`db/001`–`db/008`), servicios de identidad,
-  pedidos concurrentes, adaptador de Pey, trabajador de conciliación, rutas web/REST, servidor
-  MCP privado, empaquetador público, especificación formal `specs/formal/pedidos/OrderEdits.tla` y
-  suite de pruebas (`tests/`) fueron escritos originalmente por el equipo para este proyecto.
+- Todo el núcleo de dominio, migraciones PostgreSQL (`db/001`–`db/009`), servicios de identidad,
+  pedidos concurrentes, adaptador de Pey (QR + Push + onboarding), trabajador de conciliación, rutas
+  web/REST, servidor MCP privado, empaquetador público, especificación formal
+  `specs/formal/pedidos/OrderEdits.tla` y suite de pruebas (`tests/`, `141` pruebas) fueron escritos
+  originalmente por el equipo para este proyecto.
 
 ### Dependencias de código abierto y herramientas de terceros
 - **Runtime:** Python 3.12, FastAPI, Uvicorn, PostgreSQL 17, `psycopg` (psycopg 3), Pydantic v2,

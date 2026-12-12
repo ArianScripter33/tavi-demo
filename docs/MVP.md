@@ -2,7 +2,7 @@
 
 **Equipo y canales.** La landing se dirige a quien vende por chat. Un enlace público facilita probar la web o abrir un canal habilitado. La dueña invita al empleado con un rol individual. Cada cliente trabaja sobre la misma versión del pedido. [Recorrido de alta](ALTA_Y_OPERACION_POR_CHAT.md#entrada-desde-la-landing) · [Contrato para ediciones simultáneas](CONTRACT.md#edición-compartida-e-invitaciones)
 
-**Alcance vigente al cierre de DR-13.** Implementar el contrato C1–C6. El primer corte emite un QR tras aprobación humana en la web y ofrece consulta privada por MCP. La programación, los enlaces alojados, las herramientas adicionales del catálogo conceptual y las plataformas de chat son ampliaciones condicionadas. [Contrato de aceptación](CONTRACT.md)
+**Alcance vigente al 12 de diciembre de 2026.** Implementar el contrato C1–C6 sobre QR (`POST /codi/qr`) y la modalidad aditiva Push CoDi (`POST /codi/pn`, teléfono efímero no persistido) bajo la misma aprobación humana web con CSRF, con conciliación de anticipo + saldo (`db/009`) y consulta privada por MCP (`4` herramientas cerradas). La programación de cobros, los enlaces alojados, los cargos recurrentes y las plataformas de terceros son ampliaciones posteriores. [Contrato de aceptación](CONTRACT.md)
 
 La demo representa a quien vende por encargo y empieza a delegar. Su resultado técnico abre preguntas sobre uso recurrente y compra. El CRM progresivo y el cierre entre equipos o turnos son hipótesis posteriores. El primer circuito compara las vistas autorizadas de la dueña y de cocina.
 
@@ -18,7 +18,7 @@ Este alcance comprueba la primera pieza de los [objetivos del sistema](PRODUCTO.
 | --- | --- |
 | Preparar una solicitud de pago con monto, referencia y vencimiento. | Débitos automáticos, pagos salientes autónomos o transferencia de fondos. |
 | Mostrar el QR emitido por el adaptador de Pey. Reservar el doble HTTP a las pruebas automáticas. | Capturar contraseñas, cookies, OTP, NIP, biometría o sesiones bancarias. |
-| Aprobar la emisión puntual para un pedido y su versión. | Programación de solicitudes, push, enlace alojado y cargos recurrentes. |
+| Aprobar la emisión puntual (QR o Push CoDi con teléfono efímero) para un pedido y su versión. | Programación de solicitudes, enlace alojado y cargos recurrentes. |
 | Recibir/validar un evento firmado, registrar y conciliar una vez. | Concluir “pagado” desde texto de un LLM, screenshot o email no verificado. |
 | Activar un workflow reversible y previamente autorizado. | Ejecutar acciones irreversibles, dispensar dinero o entregar algo de alto riesgo sin controles. |
 | REST y MCP privado sobre el mismo núcleo de políticas. | Publicar un MCP universal o revender capacidades de un proveedor sin permiso contractual. |

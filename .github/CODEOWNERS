@@ -9,6 +9,8 @@
 
 # Migraciones, identidad, proveedor externo, conciliación y superficie MCP
 /db/                         @tavi-maintainer
+/src/tavi/db/                @tavi-maintainer
+/src/tavi/domain/            @tavi-maintainer
 /src/tavi/identity/          @tavi-maintainer
 /src/tavi/orders/            @tavi-maintainer
 /src/tavi/requests/          @tavi-maintainer
@@ -26,3 +28,4 @@
 /.github/                    @tavi-maintainer
 /scripts/build_public_bundle.py @tavi-maintainer
 /scripts/public_bundle_files.txt @tavi-maintainer
+/scripts/verify_submission_docs.py @tavi-maintainer

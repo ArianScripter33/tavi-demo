@@ -380,7 +380,12 @@ class IssuanceService:
         payment_request_id: str,
         payer_phone: str | None = None,
     ) -> IssuanceAttemptRecord:
+        normalized_phone: str | None = None
+        if payer_phone is not None:
+            from tavi.pey.issue import validate_mx_payer_phone
+
+            normalized_phone = validate_mx_payer_phone(payer_phone)
         attempt = self.approve_and_reserve(actor=actor, payment_request_id=payment_request_id)
         if attempt.status == "issued":
             return attempt
-        return self.execute_issuance(attempt_id=attempt.id, payer_phone=payer_phone)
+        return self.execute_issuance(attempt_id=attempt.id, payer_phone=normalized_phone)

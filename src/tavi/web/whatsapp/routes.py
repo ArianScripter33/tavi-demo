@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, ConfigDict, StrictStr
 
@@ -49,7 +50,8 @@ def build_whatsapp_router(
             raise NotFoundError("WhatsApp Cloud API is not configured")
         raw_body = await request.body()
         signature = request.headers.get("x-hub-signature-256")
-        result = whatsapp_service.handle_webhook(
+        result = await run_in_threadpool(
+            whatsapp_service.handle_webhook,
             raw_body=raw_body,
             signature_header=signature,
         )

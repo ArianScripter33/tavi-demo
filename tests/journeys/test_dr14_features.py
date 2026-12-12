@@ -148,6 +148,30 @@ def test_codi_push_issuance_reconciliation_and_isolated_helper_whatsapp_alert(ds
         client=WhatsAppCloudClient(wa_cfg, transport=httpx.MockTransport(_wa_handler)),
         public_base_url="https://tavi.example.mx",
     )
+    og_push, _ = identity.grant_client(
+        shop_id="obrador-A",
+        person_id="duena-ficticia",
+        client_name="wa-owner-push",
+        scopes=["orders:read", "orders:write", "requests:prepare"],
+    )
+    hg_push, _ = identity.grant_client(
+        shop_id="obrador-A",
+        person_id="ayudante-ficticio",
+        client_name="wa-helper-push",
+        scopes=["orders:read"],
+    )
+    wa_service.link_phone(
+        actor=owner_actor,
+        person_id="duena-ficticia",
+        client_grant_id=og_push,
+        wa_id="525600000001",
+    )
+    wa_service.link_phone(
+        actor=owner_actor,
+        person_id="ayudante-ficticio",
+        client_grant_id=hg_push,
+        wa_id="525600000002",
+    )
     wa_service.register_owner_notify_target(shop_id="obrador-A", wa_id="525600000001")
     wa_service.register_helper_notify_target(
         shop_id="obrador-A",
@@ -332,3 +356,302 @@ def test_panel_helper_onboarding_offboarding_and_three_phase_codi_onboarding(dsn
     revoked_check = helper_client.get("/cocina", follow_redirects=False)
     assert revoked_check.status_code == 303
     assert revoked_check.headers["location"].startswith("/login")
+
+
+def test_audit_regressions_revoked_whatsapp_unicode_phone_pii_and_balance(
+    dsn: str,
+) -> None:
+    """Permanent regressions for purged Tier C audit findings (Dec 12, 2026)."""
+    from tavi.chat.config import OpenRouterConfig
+    from tavi.chat.openrouter import OpenRouterChatAgent
+    from tavi.domain.models import PaymentAppliedNotice
+    from tavi.pey.transactions import parse_and_verify_transaction
+
+    ensure_synthetic_demo_seeded(dsn)
+    identity = IdentityService(dsn)
+    orders = OrderService(dsn, identity)
+    _, owner_tok, _ = identity.create_web_session(shop_id="obrador-A", person_id="duena-ficticia")
+    owner_actor, _ = identity.authenticate_web_session(owner_tok)
+
+    # 1. Unicode non-ASCII digits must be rejected by validate_mx_payer_phone.
+    arabic_ten = "\u0665\u0665\u0661\u0662\u0663\u0664\u0665\u0666\u0667\u0668"
+    fullwidth_ten = "\uff15\uff15\uff11\uff12\uff13\uff14\uff15\uff16\uff17\uff18"
+    for bad_phone in (arabic_ten, fullwidth_ten, f"521{arabic_ten}"):
+        with pytest.raises(ValidationError):
+            validate_mx_payer_phone(bad_phone)
+
+    # 2. Foreign bankAccountId on explicit shop destination and null bankAccountId when
+    #    allow_default_key_null_account=False must both be rejected.
+    ok_tx, reason_tx, _ = parse_and_verify_transaction(
+        {
+            "id": "tx_foreign_01",
+            "status": "PAID",
+            "paymentMethod": "CODI",
+            "payableType": "API_CODI_QR",
+            "payableId": "qr_default_01",
+            "amount": "350.00",
+            "currency": "MXN",
+            "bankAccountId": "ba_foreign_shop_999",
+        },
+        expected_qr_id="qr_default_01",
+        expected_account_id="cuenta-ficticia-A",
+        expected_amount_cents=35000,
+        allow_default_key_null_account=False,
+    )
+    assert ok_tx is False
+    assert reason_tx == "bank_account_mismatch"
+
+    ok_null, reason_null, _ = parse_and_verify_transaction(
+        {
+            "id": "tx_null_01",
+            "status": "PAID",
+            "paymentMethod": "CODI",
+            "payableType": "API_CODI_QR",
+            "payableId": "qr_default_01",
+            "amount": "350.00",
+            "currency": "MXN",
+            "bankAccountId": None,
+        },
+        expected_qr_id="qr_default_01",
+        expected_account_id="default",
+        expected_amount_cents=35000,
+        allow_default_key_null_account=False,
+    )
+    assert ok_null is False
+    assert reason_null == "bank_account_mismatch"
+
+    # 3. Pre-LLM PII guard blocks raw 18-digit CLABEs and 10-digit phones before OpenRouter.
+    llm_calls: list[dict[str, object]] = []
+
+    def _fail_if_called(req: httpx.Request) -> httpx.Response:
+        llm_calls.append(json.loads(req.content.decode("utf-8")))
+        return httpx.Response(500, json={"error": "should_not_be_called"})
+
+    or_key_val = "or_synth_test_key"
+    or_agent = OpenRouterChatAgent(
+        orders=orders,
+        config=OpenRouterConfig(api_key=or_key_val),
+        transport=httpx.MockTransport(_fail_if_called),
+    )
+    clabe_reply = or_agent.handle_turn(
+        actor=owner_actor,
+        message="Mi CLABE es 012180001234567899",
+    )
+    phone_reply = or_agent.handle_turn(
+        actor=owner_actor,
+        message="Manda push al 5512345678",
+    )
+    assert llm_calls == []
+    assert "/onboarding-codi" in str(clabe_reply["text"])
+    assert "/approve/{id}" in str(phone_reply["text"])
+
+    # 4. Revoked WhatsApp links/grants must stop proactive owner & helper payment alerts.
+    wa_sent: list[dict[str, object]] = []
+    wa_tok_val = "tok_synth"
+    wa_sec_val = "wa_secret_synth"
+    wa_ver_val = "verify_synth"
+    wa_cfg = WhatsAppCloudConfig(
+        phone_number_id="100001",
+        access_token=wa_tok_val,
+        app_secret=wa_sec_val,
+        verify_token=wa_ver_val,
+        base_url="https://graph.synthetic.local",
+    )
+
+    def _wa_transport(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if body.get("type") == "text":
+            wa_sent.append(body)
+        return httpx.Response(200, json={"messages": [{"id": "wamid.ok"}]})
+
+    wa_service = WhatsAppChannelService(
+        dsn,
+        config=wa_cfg,
+        orders=orders,
+        client=WhatsAppCloudClient(wa_cfg, transport=httpx.MockTransport(_wa_transport)),
+        public_base_url="https://tavi.example.mx",
+    )
+    og, _ = identity.grant_client(
+        shop_id="obrador-A",
+        person_id="duena-ficticia",
+        client_name="wa-owner-rev",
+        scopes=["orders:read", "orders:write", "requests:prepare"],
+    )
+    hg, _ = identity.grant_client(
+        shop_id="obrador-A",
+        person_id="ayudante-ficticio",
+        client_name="wa-helper-rev",
+        scopes=["orders:read"],
+    )
+    ol = wa_service.link_phone(
+        actor=owner_actor,
+        person_id="duena-ficticia",
+        client_grant_id=og,
+        wa_id="5215500003333",
+    )
+    hl = wa_service.link_phone(
+        actor=owner_actor,
+        person_id="ayudante-ficticio",
+        client_grant_id=hg,
+        wa_id="5215500004444",
+    )
+    wa_service.register_owner_notify_target(shop_id="obrador-A", wa_id="5215500003333")
+    wa_service.register_helper_notify_target(
+        shop_id="obrador-A",
+        person_id="ayudante-ficticio",
+        wa_id="5215500004444",
+    )
+    wa_service.revoke_link(actor=owner_actor, link_id=ol["link_id"])
+    wa_service.revoke_link(actor=owner_actor, link_id=hl["link_id"])
+
+    a17 = next(o for o in orders.list_orders(actor=owner_actor) if o["reference"] == "A17")
+    delivered = wa_service.notify_payment_applied(
+        PaymentAppliedNotice(
+            shop_id="obrador-A",
+            order_id=str(a17["order_id"]),
+            reference="A17",
+            customer_alias="Ana",
+            product="Pastel de chocolate",
+            amount_cents=35000,
+            total_cents=70000,
+            deposit_applied_cents=35000,
+            transaction_id="tx_rev_01",
+            ready_to_prepare=True,
+        )
+    )
+    assert delivered is False
+    assert wa_sent == []
+
+    # 5. Invalid payer_phone fails BEFORE mutating approvals/issuance_attempts;
+    #    and deposit + balance requests on the same order revision both reconcile cleanly.
+    pey_wh_sec = "whsec_" + base64.b64encode(b"0123456789abcdef0123456789abcdef").decode("ascii")
+    pey_api_val = "sk_synth_audit"
+    pey_cfg = PeyIntegrationConfig(
+        environment="sandbox",
+        integration_id="pey-audit-test",
+        base_url="https://api.pey.synthetic",
+        api_key=pey_api_val,
+        webhook_secret=pey_wh_sec,
+    )
+    tx_lookup: dict[str, dict[str, object]] = {}
+
+    def _pey_issue_transport(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/codi/qr"):
+            idx = len(tx_lookup) + 1
+            qr_id = f"qr_bal_{idx}"
+            return httpx.Response(201, json={"id": qr_id, "qrString": f"CODI:{qr_id}"})
+        return httpx.Response(404)
+
+    def _pey_tx_transport(request: httpx.Request) -> httpx.Response:
+        tx_id = request.url.path.rsplit("/", 1)[-1]
+        if tx_id in tx_lookup:
+            return httpx.Response(200, json=tx_lookup[tx_id])
+        return httpx.Response(404)
+
+    def _sign_wh(msg_id: str, payload: dict[str, object]) -> tuple[bytes, dict[str, str]]:
+        raw = json.dumps(payload).encode("utf-8")
+        ts = datetime.now(UTC)
+        sig = Webhook(pey_wh_sec).sign(msg_id, ts, raw.decode("utf-8"))
+        return raw, {
+            "webhook-id": msg_id,
+            "webhook-timestamp": str(int(ts.timestamp())),
+            "webhook-signature": sig,
+        }
+
+    issuance = IssuanceService(
+        dsn,
+        identity,
+        PeyQrIssuer(pey_cfg, transport=httpx.MockTransport(_pey_issue_transport)),
+    )
+    worker = ReconciliationWorker(
+        dsn,
+        pey_cfg,
+        PeyTransactionClient(pey_cfg, transport=httpx.MockTransport(_pey_tx_transport)),
+    )
+    dep_req = orders.create_payment_request(
+        actor=owner_actor,
+        order_id=str(a17["order_id"]),
+        order_revision=int(a17["revision"]),
+        idempotency_key="req-bal-dep-1",
+        purpose="deposit",
+    )
+    with pytest.raises(ValidationError):
+        issuance.approve_and_issue(
+            actor=owner_actor,
+            payment_request_id=str(dep_req["request_id"]),
+            payer_phone="12345",
+        )
+    with open_connection(dsn) as conn:
+        bad_attempts = conn.execute(
+            "SELECT COUNT(*) AS c FROM issuance_attempts WHERE payment_request_id = %s",
+            (dep_req["request_id"],),
+        ).fetchone()
+        assert bad_attempts is not None
+        assert int(bad_attempts["c"]) == 0
+
+    dep_attempt = issuance.approve_and_issue(
+        actor=owner_actor,
+        payment_request_id=str(dep_req["request_id"]),
+    )
+    assert dep_attempt.provider_qr_id is not None
+    tx_lookup["tx_dep_01"] = {
+        "id": "tx_dep_01",
+        "status": "PAID",
+        "paymentMethod": "CODI",
+        "payableType": "API_CODI_QR",
+        "payableId": dep_attempt.provider_qr_id,
+        "amount": 350.0,
+        "currency": "MXN",
+        "bankAccountId": "cuenta-ficticia-A",
+    }
+    wh1_body, wh1_hdrs = _sign_wh(
+        "msg_bal_dep_1",
+        {
+            "type": "codi.qr.payment_received",
+            "codiQrId": dep_attempt.provider_qr_id,
+            "transactionId": "tx_dep_01",
+            "amount": 350.0,
+            "bankAccountId": "cuenta-ficticia-A",
+        },
+    )
+    worker.ingest_webhook(raw_body=wh1_body, headers=wh1_hdrs)
+    worker.process_pending_inbox()
+
+    bal_req = orders.create_payment_request(
+        actor=owner_actor,
+        order_id=str(a17["order_id"]),
+        order_revision=int(a17["revision"]),
+        idempotency_key="req-bal-rem-1",
+        purpose="balance",
+    )
+    bal_attempt = issuance.approve_and_issue(
+        actor=owner_actor,
+        payment_request_id=str(bal_req["request_id"]),
+    )
+    assert bal_attempt.provider_qr_id is not None
+    tx_lookup["tx_bal_01"] = {
+        "id": "tx_bal_01",
+        "status": "PAID",
+        "paymentMethod": "CODI",
+        "payableType": "API_CODI_QR",
+        "payableId": bal_attempt.provider_qr_id,
+        "amount": 350.0,
+        "currency": "MXN",
+        "bankAccountId": "cuenta-ficticia-A",
+    }
+    wh2_body, wh2_hdrs = _sign_wh(
+        "msg_bal_rem_1",
+        {
+            "type": "codi.qr.payment_received",
+            "codiQrId": bal_attempt.provider_qr_id,
+            "transactionId": "tx_bal_01",
+            "amount": 350.0,
+            "bankAccountId": "cuenta-ficticia-A",
+        },
+    )
+    worker.ingest_webhook(raw_body=wh2_body, headers=wh2_hdrs)
+    worker.process_pending_inbox()
+
+    final_a17 = orders.get_order(actor=owner_actor, order_id=str(a17["order_id"]))
+    assert final_a17["deposit_applied_cents"] == 70000
+    assert final_a17["ready_to_prepare"] is True

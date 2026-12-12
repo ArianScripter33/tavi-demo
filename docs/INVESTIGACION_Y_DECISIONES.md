@@ -57,4 +57,4 @@ Toda decisión anterior se comprueba directamente en este repositorio y en la de
 - **Simulador interactivo de las 6 verticales ganadoras (sin registro ni dinero real):** `GET /simulador`
 - **Evidencia formal TLA+/TLC (`2,448` estados) y `6/6` contratos de arquitectura:** `GET /evidencia` y `specs/formal/pedidos/report.md`
 - **Ficha e interfaz MCP cerrada (`4` herramientas):** `GET /ficha`, `GET /.well-known/tavi-agent.json` y `POST /mcp`
-- **Suite automatizada sobre PostgreSQL 17 efímero:** `uv run pytest -q` (137 pruebas)
+- **Suite automatizada sobre PostgreSQL 17 efímero:** `uv run pytest -q` (141 pruebas)

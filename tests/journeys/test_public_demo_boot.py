@@ -189,6 +189,18 @@ def test_pey_test_account_null_id_reconciles_and_sends_proactive_whatsapp_once(d
         client=WhatsAppCloudClient(wa_cfg, transport=httpx.MockTransport(_wa_handler)),
         public_base_url="https://tavi.example.mx",
     )
+    og_c6, _ = identity.grant_client(
+        shop_id="obrador-A",
+        person_id="duena-ficticia",
+        client_name="wa-owner-c6",
+        scopes=["orders:read", "orders:write", "requests:prepare"],
+    )
+    wa_service.link_phone(
+        actor=owner_actor,
+        person_id="duena-ficticia",
+        client_grant_id=og_c6,
+        wa_id="525663984554",
+    )
     wa_service.register_owner_notify_target(shop_id="obrador-A", wa_id="525663984554")
 
     def _pey_tx_handler(_request: httpx.Request) -> httpx.Response:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 import uuid
 from typing import Any, Literal, cast
 
@@ -65,12 +66,26 @@ class WhatsAppChannelService:
         self._public_base_url = public_base_url.rstrip("/")
         self._chat_agent = chat_agent
         # In-memory 24h customer-service-window reply targets (zero raw phones in PostgreSQL).
-        self._recent_owner_wa_ids: dict[str, str] = {}
-        self._recent_helper_wa_ids: dict[tuple[str, str], str] = {}
+        self._recent_owner_wa_ids: dict[str, tuple[str, float]] = {}
+        self._recent_helper_wa_ids: dict[tuple[str, str], tuple[str, float]] = {}
+        self._notify_ttl_seconds = 24 * 3600.0
+        self._max_cached_targets = 2048
+
+    def _prune_notify_cache(self, now: float) -> None:
+        cutoff = now - self._notify_ttl_seconds
+        self._recent_owner_wa_ids = {
+            k: v for k, v in self._recent_owner_wa_ids.items() if v[1] >= cutoff
+        }
+        self._recent_helper_wa_ids = {
+            k: v for k, v in self._recent_helper_wa_ids.items() if v[1] >= cutoff
+        }
 
     def register_owner_notify_target(self, *, shop_id: str, wa_id: str) -> None:
         """Record an active 24h WhatsApp reply target in memory (never persisted to DB)."""
-        self._recent_owner_wa_ids[shop_id] = wa_id
+        now = time.monotonic()
+        if len(self._recent_owner_wa_ids) >= self._max_cached_targets:
+            self._prune_notify_cache(now)
+        self._recent_owner_wa_ids[shop_id] = (wa_id, now)
 
     def register_helper_notify_target(
         self,
@@ -80,7 +95,10 @@ class WhatsAppChannelService:
         wa_id: str,
     ) -> None:
         """Record an active 24h helper WhatsApp target in memory (never persisted to DB)."""
-        self._recent_helper_wa_ids[(shop_id, person_id)] = wa_id
+        now = time.monotonic()
+        if len(self._recent_helper_wa_ids) >= self._max_cached_targets:
+            self._prune_notify_cache(now)
+        self._recent_helper_wa_ids[(shop_id, person_id)] = (wa_id, now)
 
     def _assigned_helper_person_ids(self, *, shop_id: str, order_id: str) -> list[str]:
         conn = open_connection(self._dsn)
@@ -105,8 +123,26 @@ class WhatsAppChannelService:
 
     def notify_payment_applied(self, notice: PaymentAppliedNotice) -> bool:
         """Send proactive WhatsApp alerts after Pey payment commits (owner + isolated helper)."""
+        now = time.monotonic()
+        cutoff = now - self._notify_ttl_seconds
         delivered = False
-        owner_wa_id = self._recent_owner_wa_ids.get(notice.shop_id)
+        owner_wa_id: str | None = None
+        cached_owner = self._recent_owner_wa_ids.get(notice.shop_id)
+        if cached_owner is not None:
+            cand_owner_wa, recorded_at = cached_owner
+            if recorded_at < cutoff:
+                self._recent_owner_wa_ids.pop(notice.shop_id, None)
+            else:
+                owner_actor = self._resolve_linked_actor(cand_owner_wa)
+                if (
+                    owner_actor is not None
+                    and owner_actor.shop_id == notice.shop_id
+                    and owner_actor.role == "owner"
+                ):
+                    owner_wa_id = cand_owner_wa
+                else:
+                    self._recent_owner_wa_ids.pop(notice.shop_id, None)
+
         if owner_wa_id:
             paid_mxn = cents_to_mxn_decimal(notice.amount_cents)
             remaining_cents = max(0, notice.total_cents - notice.deposit_applied_cents)
@@ -142,8 +178,23 @@ class WhatsAppChannelService:
                 shop_id=notice.shop_id,
                 order_id=notice.order_id,
             ):
-                helper_wa_id = self._recent_helper_wa_ids.get((notice.shop_id, person_id))
-                if not helper_wa_id or helper_wa_id == owner_wa_id or helper_wa_id in sent_targets:
+                cached_helper = self._recent_helper_wa_ids.get((notice.shop_id, person_id))
+                if cached_helper is None:
+                    continue
+                helper_wa_id, helper_recorded_at = cached_helper
+                if helper_recorded_at < cutoff:
+                    self._recent_helper_wa_ids.pop((notice.shop_id, person_id), None)
+                    continue
+                helper_actor = self._resolve_linked_actor(helper_wa_id)
+                if (
+                    helper_actor is None
+                    or helper_actor.shop_id != notice.shop_id
+                    or helper_actor.person_id != person_id
+                    or helper_actor.role != "kitchen"
+                ):
+                    self._recent_helper_wa_ids.pop((notice.shop_id, person_id), None)
+                    continue
+                if helper_wa_id == owner_wa_id or helper_wa_id in sent_targets:
                     continue
                 helper_res = self._client.send_text(to_wa_id=helper_wa_id, body=helper_body)
                 sent_targets.add(helper_wa_id)
@@ -214,16 +265,24 @@ class WhatsAppChannelService:
     def revoke_link(self, *, actor: ActorContext, link_id: str) -> None:
         _require_owner_channel_manager(actor)
         with transaction(self._dsn) as conn:
-            cur = conn.execute(
+            row = conn.execute(
                 """
                 UPDATE whatsapp_channel_links
                 SET status = 'revoked', revoked_at = NOW()
                 WHERE id = %s AND shop_id = %s
+                RETURNING wa_id_hash, person_id
                 """,
                 (link_id, actor.shop_id),
-            )
-            if cur.rowcount == 0:
+            ).fetchone()
+            if row is None:
                 raise NotFoundError("WhatsApp channel link not found")
+            revoked_hash = str(row["wa_id_hash"])
+            revoked_person_id = str(row["person_id"])
+
+        cached_owner = self._recent_owner_wa_ids.get(actor.shop_id)
+        if cached_owner is not None and hash_wa_id(cached_owner[0]) == revoked_hash:
+            self._recent_owner_wa_ids.pop(actor.shop_id, None)
+        self._recent_helper_wa_ids.pop((actor.shop_id, revoked_person_id), None)
 
     def _claim_inbound_wamid(self, msg: InboundWhatsAppMessage) -> bool:
         sender_hash = hash_wa_id(msg.from_wa_id)
@@ -301,6 +360,8 @@ class WhatsAppChannelService:
         duplicates = 0
 
         for msg in messages:
+            if msg.phone_number_id and msg.phone_number_id != self._config.phone_number_id:
+                continue
             if not self._claim_inbound_wamid(msg):
                 duplicates += 1
                 continue
@@ -422,9 +483,13 @@ class WhatsAppChannelService:
 
     def _handle_linked(self, msg: InboundWhatsAppMessage, actor: ActorContext) -> None:
         if actor.role == "owner":
-            self._recent_owner_wa_ids[actor.shop_id] = msg.from_wa_id
+            self.register_owner_notify_target(shop_id=actor.shop_id, wa_id=msg.from_wa_id)
         elif actor.role == "kitchen":
-            self._recent_helper_wa_ids[(actor.shop_id, actor.person_id)] = msg.from_wa_id
+            self.register_helper_notify_target(
+                shop_id=actor.shop_id,
+                person_id=actor.person_id,
+                wa_id=msg.from_wa_id,
+            )
         raw_text = msg.text.strip()
         lower = raw_text.lower()
         btn = msg.interactive_id

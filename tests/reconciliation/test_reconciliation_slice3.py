@@ -363,9 +363,8 @@ def test_transaction_without_account_needs_a_matching_signed_destination(
         dsn,
         cfg,
         PeyTransactionClient(
-            cfg, transport=httpx.MockTransport(
-                lambda _: httpx.Response(200, json=transaction_detail)
-            )
+            cfg,
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, json=transaction_detail)),
         ),
     )
     event = {

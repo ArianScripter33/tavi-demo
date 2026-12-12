@@ -127,11 +127,14 @@ def test_private_sessions_separate_roles_and_keep_pilot_unfunded(dsn: str, tmp_p
         }
         request_data = {"order_id": "A17", "order_revision": 1, "idempotency_key": "pilot-a17"}
         _, kitchen_csrf = identity.authenticate_web_session(kitchen.cookies[SESSION_COOKIE_NAME])
-        assert kitchen.post(
-            "/v1/requests",
-            json=request_data,
-            headers={CSRF_HEADER_NAME: kitchen_csrf},
-        ).status_code == 403
+        assert (
+            kitchen.post(
+                "/v1/requests",
+                json=request_data,
+                headers={CSRF_HEADER_NAME: kitchen_csrf},
+            ).status_code
+            == 403
+        )
         request = owner.post("/v1/requests", json=request_data, headers=csrf_headers)
         assert request.status_code == 409
         assert request.json()["error"] == "bank_account_inactive"

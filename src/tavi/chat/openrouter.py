@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import uuid
 from datetime import datetime
 from decimal import Decimal
@@ -420,6 +421,25 @@ class OpenRouterChatAgent:
             if existing is not None:
                 return created_order_turn(existing, self._orders.list_orders(actor=actor))
 
+        # Pre-LLM PII guard: never forward raw 18-digit CLABEs or 10-digit phones to OpenRouter.
+        if re.search(r"(?<!\d)\d{18}(?!\d)", message) or re.search(r"(?<!\d)\d{10}(?!\d)", message):
+            is_clabe = bool(re.search(r"(?<!\d)\d{18}(?!\d)", message))
+            safe_text = (
+                "Por seguridad, nunca envíes tu CLABE de 18 dígitos en el chat ni a un modelo "
+                "de lenguaje. Captúrala únicamente en la pantalla protegida /onboarding-codi "
+                "(validación Banxico en memoria, nunca se guarda en texto plano)."
+                if is_clabe
+                else "Por seguridad, no envíes teléfonos de pagadores en el chat ni a un modelo "
+                "de lenguaje. Abre el enlace /approve/{id} del pedido y captura ahí el celular "
+                "de 10 dígitos para enviar el cobro Push CoDi directo a Pey/Banxico sin guardarlo."
+            )
+            return {
+                "mcp_trace": "Guardia PII · bloqueado antes del LLM",
+                "text": safe_text,
+                "orders": [],
+                "kitchen_orders": [],
+            }
+
         # Deterministic fast path for explicit UI buttons and conceptual chips
         if act in {"future_pizza", "kitchen", "new_order_prompt", "prepare_a17"} or act.startswith(
             ("prepare:", "prepare_balance:")
@@ -440,7 +460,9 @@ class OpenRouterChatAgent:
                 role = item.get("role", "")
                 content = item.get("content", "").strip()
                 if role in {"user", "assistant"} and content:
-                    messages.append({"role": role, "content": content[:400]})
+                    redacted = re.sub(r"(?<!\d)\d{18}(?!\d)", "[CLABE_REDACTADA]", content)
+                    redacted = re.sub(r"(?<!\d)\d{10}(?!\d)", "[TEL_REDACTADO]", redacted)
+                    messages.append({"role": role, "content": redacted[:400]})
         messages.append({"role": "user", "content": message.strip()[:500]})
 
         traces: list[str] = []

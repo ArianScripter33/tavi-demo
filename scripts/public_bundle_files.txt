@@ -12,6 +12,7 @@ db/005_audit_hardening.sql
 db/006_whatsapp.sql
 db/007_inbox_retry.sql
 db/008_pilot_web_sessions.sql
+db/009_balance_payment_applications.sql
 docs/CONTRACT.md
 docs/ENTREGA_PUBLICA.md
 docs/INVESTIGACION_Y_DECISIONES.md

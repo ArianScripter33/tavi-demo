@@ -282,6 +282,23 @@ class ReconciliationWorker:
 
         is_active = codi_status == "ACTIVE"
         with transaction(self._dsn) as conn:
+            claimed = conn.execute(
+                """
+                UPDATE webhook_inbox
+                SET status = 'processed',
+                    locked_until = NULL,
+                    last_error = NULL,
+                    processed_at = NOW()
+                WHERE id = %s
+                  AND status = 'processing'
+                  AND attempts = %s
+                  AND locked_until > clock_timestamp()
+                RETURNING id
+                """,
+                (inbox_id, attempt),
+            ).fetchone()
+            if claimed is None:
+                return 0
             updated_shops = conn.execute(
                 """
                 UPDATE shops
@@ -305,18 +322,7 @@ class ReconciliationWorker:
                         Jsonb({"codi_status": codi_status, "bank_account_active": is_active}),
                     ),
                 )
-            cur = conn.execute(
-                """
-                UPDATE webhook_inbox
-                SET status = 'processed',
-                    locked_until = NULL,
-                    last_error = NULL,
-                    processed_at = NOW()
-                WHERE id = %s AND status = 'processing' AND attempts = %s
-                """,
-                (inbox_id, attempt),
-            )
-            return 1 if cur.rowcount == 1 else 0
+            return 1
 
     def _mark_inbox_rejected(self, inbox_id: int, attempt: int, reason: str) -> int:
         with transaction(self._dsn) as conn:
@@ -521,11 +527,14 @@ class ReconciliationWorker:
         existing_app = conn.execute(
             """
             SELECT id FROM payment_applications
-            WHERE shop_id = %s AND order_id = %s AND order_revision = %s
+            WHERE shop_id = %s AND payment_request_id = %s
             """,
-            (attempt_row["shop_id"], order_row["id"], order_row["revision"]),
+            (attempt_row["shop_id"], req_row["id"]),
         ).fetchone()
-        if existing_app is not None:
+        if existing_app is not None or (
+            int(order_row["deposit_applied_cents"]) + fact.amount_cents
+            > int(order_row["total_cents"])
+        ):
             self._insert_review_receipt(
                 conn,
                 tx_id=fact.transaction_id,
@@ -587,23 +596,24 @@ class ReconciliationWorker:
                 fact.amount_cents,
             ),
         )
-        conn.execute(
-            """
-            INSERT INTO release_effects (
-                id, shop_id, order_id, order_revision, effect_type,
-                application_id, idempotency_effect_key
+        if not bool(order_row["ready_to_prepare"]):
+            conn.execute(
+                """
+                INSERT INTO release_effects (
+                    id, shop_id, order_id, order_revision, effect_type,
+                    application_id, idempotency_effect_key
+                )
+                VALUES (%s, %s, %s, %s, 'ready_to_prepare', %s, %s)
+                """,
+                (
+                    effect_id,
+                    attempt_row["shop_id"],
+                    order_row["id"],
+                    order_row["revision"],
+                    app_id,
+                    effect_key,
+                ),
             )
-            VALUES (%s, %s, %s, %s, 'ready_to_prepare', %s, %s)
-            """,
-            (
-                effect_id,
-                attempt_row["shop_id"],
-                order_row["id"],
-                order_row["revision"],
-                app_id,
-                effect_key,
-            ),
-        )
         conn.execute(
             """
             UPDATE orders

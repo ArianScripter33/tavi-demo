@@ -12,19 +12,24 @@ from tavi.pey.config import PeyIntegrationConfig
 
 _CLABE_18_RE = re.compile(r"(?<!\d)\d{18}(?!\d)")
 _PHONE_10_RE = re.compile(r"(?<!\d)\d{10}(?!\d)")
-_NON_DIGIT_RE = re.compile(r"\D+")
+_NON_DIGIT_RE = re.compile(r"[^0-9]+")
 
 IssueOutcomeStatus = Literal["issued", "outcome_unknown", "failed_pre_send"]
 
 
 def validate_mx_payer_phone(raw: str) -> str:
     """Validate and normalize a 10-digit Mexican mobile phone for Pey CoDi Push (POST /codi/pn)."""
-    digits = _NON_DIGIT_RE.sub("", raw.strip())
+    cleaned = raw.strip()
+    if any(ch.isdigit() and not ch.isascii() for ch in cleaned):
+        raise ValidationError(
+            "El celular para cobro Push CoDi debe tener exactamente 10 dígitos ASCII en México"
+        )
+    digits = _NON_DIGIT_RE.sub("", cleaned)
     if len(digits) == 13 and digits.startswith("521"):
         digits = digits[3:]
     elif len(digits) == 12 and digits.startswith("52"):
         digits = digits[2:]
-    if len(digits) != 10 or not digits.isdigit():
+    if len(digits) != 10 or not digits.isascii() or not digits.isdigit():
         raise ValidationError(
             "El celular para cobro Push CoDi debe tener exactamente 10 dígitos en México"
         )
@@ -203,9 +208,7 @@ class PeyQrIssuer:
                 return PeyIssueResult(status="outcome_unknown", error_code="invalid_json_201")
             if not isinstance(body, dict):
                 return PeyIssueResult(status="outcome_unknown", error_code="non_object_201")
-            raw_pn_id = (
-                body.get("id") or body.get("codiPnId") or body.get("pushNotificationId")
-            )
+            raw_pn_id = body.get("id") or body.get("codiPnId") or body.get("pushNotificationId")
             if not isinstance(raw_pn_id, str) or not raw_pn_id.strip():
                 return PeyIssueResult(status="outcome_unknown", error_code="missing_pn_id")
             pn_id = raw_pn_id.strip()
