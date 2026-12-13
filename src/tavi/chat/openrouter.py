@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 import uuid
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -23,6 +22,7 @@ from tavi.chat.deterministic import (
     format_kitchen_projection,
     summarize_orders_metrics,
 )
+from tavi.domain.clabe import detect_sensitive_pii, redact_sensitive_pii
 from tavi.domain.errors import IdempotencyConflictError, TaviError
 from tavi.domain.models import ActorContext, RequestPurpose
 from tavi.domain.money import cents_to_mxn_decimal, mxn_decimal_to_cents
@@ -356,7 +356,7 @@ class OpenRouterChatAgent:
                 return json.dumps(
                     {
                         "orders": [format_chat_order(r) for r in rows],
-                        "summary": summarize_orders_metrics(rows),
+                        "summary": summarize_orders_metrics(rows, limit_applied=limit),
                     },
                     ensure_ascii=False,
                 )
@@ -472,14 +472,14 @@ class OpenRouterChatAgent:
             if existing is not None:
                 return created_order_turn(existing, self._orders.list_orders(actor=actor))
 
-        # Pre-LLM PII guard: never forward raw 18-digit CLABEs or 10-digit phones to OpenRouter.
-        if re.search(r"(?<!\d)\d{18}(?!\d)", message) or re.search(r"(?<!\d)\d{10}(?!\d)", message):
-            is_clabe = bool(re.search(r"(?<!\d)\d{18}(?!\d)", message))
+        # Pre-LLM PII guard: never forward raw or formatted CLABEs/phones to OpenRouter.
+        pii_kind = detect_sensitive_pii(message)
+        if pii_kind is not None:
             safe_text = (
                 "Por seguridad, nunca envíes tu CLABE de 18 dígitos en el chat ni a un modelo "
                 "de lenguaje. Captúrala únicamente en la pantalla protegida /onboarding-codi "
                 "(validación Banxico en memoria, nunca se guarda en texto plano)."
-                if is_clabe
+                if pii_kind == "clabe"
                 else "Por seguridad, no envíes teléfonos de pagadores en el chat ni a un modelo "
                 "de lenguaje. Abre el enlace /approve/{id} del pedido y captura ahí el celular "
                 "de 10 dígitos para enviar el cobro Push CoDi directo a Pey/Banxico sin guardarlo."
@@ -511,8 +511,7 @@ class OpenRouterChatAgent:
                 role = item.get("role", "")
                 content = item.get("content", "").strip()
                 if role in {"user", "assistant"} and content:
-                    redacted = re.sub(r"(?<!\d)\d{18}(?!\d)", "[CLABE_REDACTADA]", content)
-                    redacted = re.sub(r"(?<!\d)\d{10}(?!\d)", "[TEL_REDACTADO]", redacted)
+                    redacted = redact_sensitive_pii(content)
                     messages.append({"role": role, "content": redacted[:900]})
         messages.append({"role": "user", "content": message.strip()[:500]})
 

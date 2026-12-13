@@ -224,7 +224,11 @@ class ReconciliationWorker:
                 continue
 
             if not qr_id:
-                qr_id = str(tx_raw.get("payableId", "")).strip()
+                qr_id = (
+                    tx_id
+                    if event_type == EXPECTED_PN_PAYMENT_EVENT_TYPE
+                    else str(tx_raw.get("payableId", "")).strip()
+                )
             if not qr_id:
                 processed += self._mark_inbox_rejected(inbox_id, attempt, "missing_correlation_ids")
                 continue
@@ -361,6 +365,24 @@ class ReconciliationWorker:
             self._notify_payment_applied(notice)
         return reconciled_count
 
+    def poll_push_for_missing_event(self, *, provider_transaction_id: str) -> int:
+        """Recover a missed CoDi Push webhook directly via GET /transaction/{transactionId}."""
+        tx_raw = self._tx_client.get_transaction(provider_transaction_id)
+        if str(tx_raw.get("status", "")).strip() != "PAID":
+            return 0
+        if tx_raw.get("bankAccountId") is None and not self._config.allow_test_account_null_id:
+            return 0
+        with transaction(self._dsn) as conn:
+            notice = self._reconcile_verified_fact_in_tx(
+                conn,
+                qr_id=provider_transaction_id,
+                tx_raw=tx_raw,
+                source="provider_lookup",
+                webhook_payload=None,
+            )
+        self._notify_payment_applied(notice)
+        return 1 if notice is not None else 0
+
     @staticmethod
     def _webhook_matches_transaction(
         *,
@@ -409,14 +431,22 @@ class ReconciliationWorker:
 
         # Non-locking lookup of (order_id, shop_id) first so we lock in canonical global order:
         # orders -> payment_requests -> issuance_attempts -> payment_receipts.
-        attempt_lookup = conn.execute(
-            """
-            SELECT id, shop_id, order_id, payment_request_id
-            FROM issuance_attempts
-            WHERE provider_qr_id = %s
-            """,
-            (qr_id,),
-        ).fetchone()
+        correlation_candidates: list[str] = []
+        for cand in (qr_id, tx_id, str(tx_raw.get("payableId", "")).strip()):
+            if cand and cand not in correlation_candidates:
+                correlation_candidates.append(cand)
+        attempt_lookup = None
+        for cand in correlation_candidates:
+            attempt_lookup = conn.execute(
+                """
+                SELECT id, shop_id, order_id, payment_request_id
+                FROM issuance_attempts
+                WHERE provider_qr_id = %s
+                """,
+                (cand,),
+            ).fetchone()
+            if attempt_lookup is not None:
+                break
         if attempt_lookup is None:
             ok, reason, fact = parse_and_verify_transaction(
                 tx_raw,
@@ -477,16 +507,20 @@ class ReconciliationWorker:
             tx_raw=tx_raw,
         )
         signed_account = webhook_payload.get("bankAccountId") if webhook_payload else None
+        matched_provider_id = str(attempt_row["provider_qr_id"] or qr_id)
+        is_push = str(attempt_row["provider_qr_string"] or "").startswith("CODI_PUSH_SENT:")
 
         ok, reason, fact = parse_and_verify_transaction(
             tx_raw,
-            expected_qr_id=qr_id,
+            expected_qr_id=matched_provider_id,
             expected_account_id=str(attempt_row["bank_account_id"]),
             expected_amount_cents=int(attempt_row["amount_cents"]),
             verified_webhook_account_id=signed_account if isinstance(signed_account, str) else None,
             expected_attempt_ref=str(attempt_row["opaque_metadata_ref"]),
             allow_default_key_null_account=self._config.allow_test_account_null_id,
+            is_push_notification=is_push,
         )
+        qr_id = matched_provider_id
         if fact is None:
             return None
 

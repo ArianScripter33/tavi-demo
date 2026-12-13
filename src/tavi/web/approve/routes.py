@@ -257,21 +257,37 @@ def build_approve_router(
         escaped_req_id = html.escape(request_id, quote=True)
         existing_qr_id = summary.get("provider_qr_id")
         existing_qr_string = summary.get("provider_qr_string")
+        req_purpose = str(summary.get("purpose") or "deposit")
+        is_balance = req_purpose == "balance"
 
         if isinstance(existing_qr_id, str) and isinstance(existing_qr_string, str):
-            is_ready = bool(summary.get("ready_to_prepare"))
+            is_paid = str(summary.get("state") or "") == "fulfilled"
             is_push = existing_qr_string.startswith("CODI_PUSH_SENT:")
-            status_pill = (
-                "<span class='tavi-pill tavi-pill-verified'>"
-                "Anticipo confirmado · Listo para preparar</span>"
-                if is_ready
-                else "<span class='tavi-pill tavi-pill-pending'>Esperando anticipo</span>"
-            )
+            if is_balance:
+                status_pill = (
+                    "<span class='tavi-pill tavi-pill-verified'>"
+                    "Saldo confirmado · Pedido liquidado</span>"
+                    if is_paid
+                    else "<span class='tavi-pill tavi-pill-pending'>Esperando saldo</span>"
+                )
+            else:
+                status_pill = (
+                    "<span class='tavi-pill tavi-pill-verified'>"
+                    "Anticipo confirmado · Listo para preparar</span>"
+                    if is_paid
+                    else "<span class='tavi-pill tavi-pill-pending'>Esperando anticipo</span>"
+                )
             if is_push:
-                status_note = (
-                    "<p class='tavi-m0'><strong>¡Pago Push CoDi verificado por Pey!</strong> "
+                paid_copy = (
+                    "<p class='tavi-m0'><strong>¡Saldo Push CoDi verificado por Pey!</strong> "
+                    "Este pedido quedó liquidado al 100%.</p>"
+                    if is_balance
+                    else "<p class='tavi-m0'><strong>¡Pago Push CoDi verificado por Pey!</strong> "
                     "Este pedido ya está listo para preparar en Vista Cocina.</p>"
-                    if is_ready
+                )
+                status_note = (
+                    paid_copy
+                    if is_paid
                     else (
                         "<p class='tavi-m0'><strong>Notificación Push CoDi enviada directo al "
                         "banco de tu cliente.</strong> Sin escanear QR ni guardar su celular en "
@@ -291,10 +307,16 @@ def build_approve_router(
                 page_title = "TAVI · Push CoDi enviado"
             else:
                 qr_uri = render_qr_data_uri(existing_qr_string)
+                paid_qr_copy = (
+                    "<p class='tavi-m0'><strong>¡Saldo verificado por Pey!</strong> Este pedido "
+                    "quedó liquidado al 100%.</p>"
+                    if is_balance
+                    else "<p class='tavi-m0'><strong>¡Pago verificado por Pey!</strong> Este "
+                    "pedido ya está listo para preparar en Vista Cocina.</p>"
+                )
                 status_note = (
-                    "<p class='tavi-m0'><strong>¡Pago verificado por Pey!</strong> Este pedido "
-                    "ya está listo para preparar en Vista Cocina.</p>"
-                    if is_ready
+                    paid_qr_copy
+                    if is_paid
                     else (
                         "<p class='tavi-m0'><strong>Ahora sí ya puedes compartir este código QR "
                         "con tu cliente.</strong> Cuando el banco confirme el abono, TAVI "
@@ -345,9 +367,12 @@ def build_approve_router(
             )
             return HTMLResponse(content=body, status_code=200)
 
+        confirm_h1 = (
+            "Confirmar solicitud de saldo" if is_balance else "Confirmar solicitud de anticipo"
+        )
         content = (
             "<section class='tavi-card tavi-stack'>"
-            "<h1 class='tavi-title'>Confirmar solicitud de anticipo</h1>"
+            f"<h1 class='tavi-title'>{confirm_h1}</h1>"
             "<dl class='tavi-kv'>"
             "<dt>Pedido</dt>"
             f"<dd><strong>{html.escape(str(summary['reference']))}</strong> "
@@ -437,17 +462,20 @@ def build_approve_router(
                         polled.get("provider_qr_string"), str
                     ):
                         return RedirectResponse(url=f"/approve/{request_id}", status_code=303)
+                refresh_label = (
+                    "Actualizar estado del cobro Push" if use_push else "Actualizar estado del QR"
+                )
                 pending_content = (
                     "<section class='tavi-card tavi-stack'>"
                     "<span class='tavi-pill tavi-pill-review'>Emisión incierta</span>"
                     "<h1 class='tavi-title'>Emisión en verificación con Pey</h1>"
                     "<p class='tavi-note tavi-m0'>La solicitud anterior sigue en vuelo o en "
                     "verificación con Pey. Por seguridad TAVI nunca duplica el cobro: toca "
-                    "<strong>Actualizar estado del QR</strong> en unos segundos para ver el "
-                    "código si ya fue emitido.</p>"
+                    f"<strong>{refresh_label}</strong> en unos segundos para ver el estado si ya "
+                    "fue emitido.</p>"
                     "<div class='tavi-btn-row'>"
                     f"<a class='tavi-btn tavi-btn-primary' href='/approve/{escaped_req_id}'>"
-                    "Actualizar estado del QR</a>"
+                    f"{refresh_label}</a>"
                     f"<a class='tavi-btn tavi-btn-outline' "
                     f"href='/chat?approved_req={escaped_req_id}'>"
                     "← Volver al chat de TAVI</a>"
@@ -482,6 +510,37 @@ def build_approve_router(
                     header_right_html="<a class='tavi-nav-link' href='/chat'>← Volver al chat</a>",
                 )
                 return HTMLResponse(content=err_body, status_code=exc.status_code)
+            if attempt.status == "failed_pre_send":
+                err_code = html.escape(attempt.last_error_code or "http_400")
+                retry_reason = (
+                    "Pey rechazó el envío Push CoDi antes de generar el cobro (es posible que "
+                    "ese celular no tenga CoDi activado en su banco o el formato sea inválido). "
+                    "No se creó ningún cargo: puedes corregir el número o emitir un código QR "
+                    "CoDi desde la misma solicitud."
+                    if use_push
+                    else "Pey rechazó la emisión del QR antes de generarlo. No se creó ningún "
+                    "cargo: revisa los datos e intenta nuevamente."
+                )
+                failed_content = (
+                    "<section class='tavi-card tavi-stack'>"
+                    "<span class='tavi-pill tavi-pill-review'>No emitido · Sin cargo</span>"
+                    "<h1 class='tavi-title'>Pey no pudo enviar el cobro</h1>"
+                    f"<p class='tavi-note tavi-m0'>{retry_reason}</p>"
+                    f"<p class='tavi-note tavi-m0'>Código del proveedor: "
+                    f"<code>{err_code}</code></p>"
+                    "<div class='tavi-btn-row'>"
+                    f"<a class='tavi-btn tavi-btn-primary' href='/approve/{escaped_req_id}'>"
+                    "← Volver para corregir número o emitir QR CoDi</a>"
+                    "<a class='tavi-btn tavi-btn-outline' href='/chat'>Volver al chat de TAVI</a>"
+                    "</div>"
+                    "</section>"
+                )
+                failed_body = render_page(
+                    title="TAVI · Cobro no emitido",
+                    body_html=failed_content,
+                    header_right_html="<a class='tavi-nav-link' href='/chat'>← Volver al chat</a>",
+                )
+                return HTMLResponse(content=failed_body, status_code=422)
             amount_mxn = cents_to_mxn_decimal(attempt.amount_cents)
             sent_to_whatsapp = False
             if (
@@ -536,10 +595,13 @@ def build_approve_router(
                         if sent_to_whatsapp
                         else ""
                     )
+                    pending_pill = (
+                        "Esperando saldo" if attempt.purpose == "balance" else "Esperando anticipo"
+                    )
                     qr_info = (
                         "<div class='tavi-qr-box'>"
                         f"<img src='{qr_uri}' alt='Código QR CoDi' width='240' height='240'/>"
-                        "<span class='tavi-pill tavi-pill-pending'>Esperando anticipo</span>"
+                        f"<span class='tavi-pill tavi-pill-pending'>{pending_pill}</span>"
                         "<p class='tavi-m0'><strong>Ahora sí ya puedes compartir este código QR "
                         "con tu cliente.</strong> Cuando el banco confirme el abono, TAVI avisará "
                         "en tu chat y actualizará cocina.</p>"

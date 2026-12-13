@@ -851,6 +851,7 @@ class OrderService:
                     pr.id,
                     pr.order_id,
                     pr.order_revision,
+                    pr.purpose,
                     pr.amount_cents,
                     pr.masked_destination,
                     pr.expiration_seconds,

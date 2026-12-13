@@ -295,6 +295,7 @@ class IssuanceService:
                     expiration_seconds=attempt.expiration_seconds,
                     bank_account_id=attempt.bank_account_id,
                     opaque_metadata_ref=attempt.opaque_metadata_ref,
+                    purpose=attempt.purpose,
                 )
             else:
                 result = self._issuer.create_qr(
@@ -303,6 +304,7 @@ class IssuanceService:
                     expiration_seconds=attempt.expiration_seconds,
                     bank_account_id=attempt.bank_account_id,
                     opaque_metadata_ref=attempt.opaque_metadata_ref,
+                    purpose=attempt.purpose,
                 )
         except ValidationError as exc:
             with transaction(self._dsn) as conn:
@@ -324,7 +326,10 @@ class IssuanceService:
             elif result.status == "outcome_unknown":
                 new_req_state = "outcome_unknown"
             else:
-                new_req_state = "exception"
+                # Deterministic 4xx pre-send rejection (failed_pre_send, e.g. payer phone not
+                # enrolled in CoDi): revert to awaiting_confirmation so owner can fix phone
+                # or fall back to QR CoDi on the same approval link.
+                new_req_state = "awaiting_confirmation"
 
             updated = conn.execute(
                 """

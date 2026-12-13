@@ -55,6 +55,7 @@ def parse_and_verify_transaction(
     verified_webhook_account_id: str | None = None,
     expected_attempt_ref: str | None = None,
     allow_default_key_null_account: bool = False,
+    is_push_notification: bool = False,
 ) -> tuple[bool, str, ProviderTransactionFact | None]:
     """Validate GET /transaction/{id} against CONTRACT.md reconciliation rules."""
     tx_id = str(raw.get("id", "")).strip()
@@ -87,16 +88,30 @@ def parse_and_verify_transaction(
         amount_cents=amount_cents,
     )
 
-    if tx_id == expected_qr_id:
-        return False, "transaction_id_equals_qr_id", fact
     if status != "PAID":
         return False, "status_not_paid", fact
     if payment_method != "CODI":
         return False, "payment_method_not_codi", fact
     if payable_type not in {"API_CODI_QR", "API_CODI_PN", "CODI_PN"}:
         return False, "payable_type_not_api_codi_qr", fact
-    if payable_id != expected_qr_id:
-        return False, "payable_id_mismatch", fact
+
+    if is_push_notification and payable_type in {"API_CODI_PN", "CODI_PN"}:
+        # Official Pey POST /codi/pn returns transactionId (matching tx_id), while GET
+        # /transaction/{id} carries a separate internal payableId. Require attempt ref
+        # lock when correlating by transactionId, or exact payableId equality otherwise.
+        if tx_id == expected_qr_id:
+            if expected_attempt_ref:
+                observed_ref = _extract_tavi_attempt_ref(raw)
+                if observed_ref != expected_attempt_ref:
+                    return False, "attempt_ref_mismatch", fact
+        elif payable_id != expected_qr_id:
+            return False, "payable_id_mismatch", fact
+    else:
+        if tx_id == expected_qr_id:
+            return False, "transaction_id_equals_qr_id", fact
+        if payable_id != expected_qr_id:
+            return False, "payable_id_mismatch", fact
+
     if currency != SUPPORTED_CURRENCY:
         return False, "currency_mismatch", fact
     if expected_account_id == "default":

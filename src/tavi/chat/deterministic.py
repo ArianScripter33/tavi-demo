@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from tavi.domain.clabe import detect_sensitive_pii
 from tavi.domain.errors import (
     AccountInactiveError,
     ConflictError,
@@ -89,74 +90,119 @@ def format_chat_order(order: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def summarize_orders_metrics(order_list: list[dict[str, Any]]) -> dict[str, Any]:
+def summarize_orders_metrics(
+    order_list: list[dict[str, Any]],
+    *,
+    limit_applied: int | None = None,
+) -> dict[str, Any]:
     """Deterministic integer-cent cashflow & repeat-customer summary (zero floats)."""
     total_applied_cents = 0
     total_pending_balance_cents = 0
     ready_count = 0
     pending_count = 0
     in_review_count = 0
+    unnamed_pending_orders_count = 0
+    unnamed_pending_balance_cents = 0
     customer_acc: dict[str, dict[str, int]] = {}
+    display_names: dict[str, str] = {}
+    in_review_orders: list[dict[str, Any]] = []
 
     for o in order_list:
         applied = int(o["deposit_applied_cents"])
         remaining = int(o["remaining_order_balance_cents"])
         is_ready = bool(o.get("ready_to_prepare"))
         review = str(o.get("review_status", "none"))
-        alias = str(o.get("customer_alias", "")) or "Cliente"
+        raw_alias = " ".join(str(o.get("customer_alias", "")).split())
+        alias_display = raw_alias or "Cliente"
 
         total_applied_cents += applied
-        total_pending_balance_cents += remaining
         if is_ready:
             ready_count += 1
         else:
             pending_count += 1
+
         if review != "none":
             in_review_count += 1
+            in_review_orders.append(
+                {
+                    "reference": str(o["reference"]),
+                    "customer_alias": alias_display,
+                    "product": str(o["product"]),
+                    "remaining_mxn": f"MXN {cents_to_mxn_decimal(remaining)}",
+                    "review_status": review,
+                }
+            )
+            continue
+
+        total_pending_balance_cents += remaining
+        if not raw_alias:
+            if remaining > 0:
+                unnamed_pending_orders_count += 1
+                unnamed_pending_balance_cents += remaining
+            continue
+
+        alias_key = raw_alias.casefold()
+        if alias_key not in display_names or (
+            display_names[alias_key].islower() and not raw_alias.islower()
+        ):
+            display_names[alias_key] = raw_alias
 
         acc = customer_acc.setdefault(
-            alias,
-            {"orders_count": 0, "ready_count": 0, "pending_balance_cents": 0},
+            alias_key,
+            {
+                "orders_count": 0,
+                "ready_count": 0,
+                "pending_balance_cents": 0,
+                "confirmed_balance_cents": 0,
+                "unpaid_deposit_cents": 0,
+            },
         )
         acc["orders_count"] += 1
         if is_ready:
             acc["ready_count"] += 1
+            acc["confirmed_balance_cents"] += remaining
+        else:
+            acc["unpaid_deposit_cents"] += int(o["deposit_cents"])
         acc["pending_balance_cents"] += remaining
 
     by_customer = {
-        alias: {
+        display_names[key]: {
             "orders_count": vals["orders_count"],
             "ready_count": vals["ready_count"],
             "pending_balance_mxn": f"MXN {cents_to_mxn_decimal(vals['pending_balance_cents'])}",
+            "confirmed_balance_mxn": f"MXN {cents_to_mxn_decimal(vals['confirmed_balance_cents'])}",
         }
-        for alias, vals in sorted(customer_acc.items())
+        for key, vals in sorted(customer_acc.items(), key=lambda kv: display_names[kv[0]])
     }
     unpaid_deposit_orders = [
         {
             "reference": str(o["reference"]),
-            "customer_alias": str(o.get("customer_alias", "")) or "Cliente",
+            "customer_alias": " ".join(str(o.get("customer_alias", "")).split()) or "Cliente",
             "product": str(o["product"]),
             "deposit_mxn": f"MXN {cents_to_mxn_decimal(int(o['deposit_cents']))}",
             "delivery_date": o.get("delivery_date"),
         }
         for o in order_list
-        if not bool(o.get("ready_to_prepare"))
+        if not bool(o.get("ready_to_prepare")) and str(o.get("review_status", "none")) == "none"
     ]
     pending_balances = [
         {
-            "customer_alias": alias,
+            "customer_alias": display_names[key],
             "pending_balance_mxn": f"MXN {cents_to_mxn_decimal(vals['pending_balance_cents'])}",
+            "confirmed_balance_mxn": f"MXN {cents_to_mxn_decimal(vals['confirmed_balance_cents'])}",
+            "unpaid_deposit_mxn": f"MXN {cents_to_mxn_decimal(vals['unpaid_deposit_cents'])}",
             "orders_count": vals["orders_count"],
         }
-        for alias, vals in sorted(
+        for key, vals in sorted(
             customer_acc.items(),
-            key=lambda kv: (-kv[1]["pending_balance_cents"], kv[0]),
+            key=lambda kv: (-kv[1]["pending_balance_cents"], display_names[kv[0]]),
         )
         if vals["pending_balance_cents"] > 0
     ]
     estimated_link_savings_cents = (total_applied_cents * 5) // 100
     return {
         "total_orders": len(order_list),
+        "truncated": bool(limit_applied is not None and len(order_list) >= limit_applied),
         "ready_count": ready_count,
         "pending_count": pending_count,
         "in_review_count": in_review_count,
@@ -165,6 +211,11 @@ def summarize_orders_metrics(order_list: list[dict[str, Any]]) -> dict[str, Any]
         "estimated_link_savings_mxn": f"MXN {cents_to_mxn_decimal(estimated_link_savings_cents)}",
         "unpaid_deposit_orders": unpaid_deposit_orders,
         "pending_balances": pending_balances,
+        "in_review_orders": in_review_orders,
+        "unnamed_pending_orders_count": unnamed_pending_orders_count,
+        "unnamed_pending_balance_mxn": (
+            f"MXN {cents_to_mxn_decimal(unnamed_pending_balance_cents)}"
+        ),
         "by_customer": by_customer,
     }
 
@@ -444,13 +495,13 @@ class DeterministicChatAgent:
             if existing is not None:
                 return created_order_turn(existing, self._orders.list_orders(actor=actor))
 
-        if re.search(r"(?<!\d)\d{18}(?!\d)", msg) or re.search(r"(?<!\d)\d{10}(?!\d)", msg):
-            is_clabe = bool(re.search(r"(?<!\d)\d{18}(?!\d)", msg))
+        pii_kind = detect_sensitive_pii(msg)
+        if pii_kind is not None:
             safe_text = (
                 "Por seguridad, nunca envíes tu CLABE de 18 dígitos en el chat. "
                 "Captúrala únicamente en la pantalla protegida /onboarding-codi "
                 "(validación Banxico en memoria, nunca se guarda en texto plano)."
-                if is_clabe
+                if pii_kind == "clabe"
                 else "Por seguridad, no envíes teléfonos de pagadores en el chat. "
                 "Abre el enlace /approve/{id} del pedido y captura ahí el celular de 10 dígitos "
                 "para enviar el cobro Push CoDi directo a Pey/Banxico sin guardarlo."
@@ -760,14 +811,22 @@ class DeterministicChatAgent:
         )
 
         if act == "quincena" or _QUINCENA_RE.search(lower):
-            metrics = summarize_orders_metrics(order_list)
+            metrics = summarize_orders_metrics(order_list, limit_applied=50)
             debtors: list[dict[str, Any]] = metrics["pending_balances"]
+            in_review_items: list[dict[str, Any]] = metrics["in_review_orders"]
+            review_note = (
+                f" Nota: {len(in_review_items)} pedido(s) En revisión se excluyen de cobranza "
+                "hasta validar en /panel."
+                if in_review_items
+                else ""
+            )
             if not debtors:
                 return {
                     "mcp_trace": "MCP · list_orders → Memoria operativa accionable",
                     "text": (
                         "Cuentas al corriente: no tienes saldos pendientes por cobrar en este "
                         f"momento. Anticipos aplicados: {metrics['total_deposits_applied_mxn']}."
+                        f"{review_note}"
                     ),
                     "orders": [format_chat_order(o) for o in order_list],
                     "kitchen_orders": kitchen,
@@ -776,17 +835,24 @@ class DeterministicChatAgent:
                 f"{d['customer_alias']} ({d['pending_balance_mxn']})" for d in debtors[:5]
             )
             top = debtors[0]
-            draft_msg = (
-                f"«Hola {top['customer_alias']}, te comparto tu resumen de TAVI: "
-                f"queda pendiente {top['pending_balance_mxn']}. Cuando me indiques te mando "
-                "tu cobro CoDi sin comisión.»"
-            )
+            if top["confirmed_balance_mxn"] != "MXN 0.00":
+                draft_msg = (
+                    f"«Hola {top['customer_alias']}, te comparto tu resumen de TAVI: "
+                    f"queda pendiente {top['confirmed_balance_mxn']} de saldo. Cuando me indiques "
+                    "te mando tu cobro CoDi sin comisión.»"
+                )
+            else:
+                draft_msg = (
+                    f"«Hola {top['customer_alias']}, te comparto tu resumen de TAVI: "
+                    f"falta tu apartado/saldo ({top['pending_balance_mxn']}). Cuando me indiques "
+                    "te mando tu cobro CoDi sin comisión.»"
+                )
             return {
                 "mcp_trace": f"MCP · list_orders → {len(debtors)} clientes con saldo pendiente",
                 "text": (
                     f"Saldos pendientes hoy ({metrics['total_pending_balance_mxn']} en total): "
                     f"{debtors_str}. Borrador opcional para reenviar (TAVI nunca envía "
-                    f"recordatorios sin tu confirmación): {draft_msg}"
+                    f"recordatorios sin tu confirmación): {draft_msg}{review_note}"
                 ),
                 "orders": [format_chat_order(o) for o in order_list],
                 "kitchen_orders": kitchen,

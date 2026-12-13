@@ -7,12 +7,15 @@ from typing import Literal
 import httpx
 
 from tavi.domain.errors import ValidationError
+from tavi.domain.models import RequestPurpose
 from tavi.domain.money import cents_to_mxn_decimal
 from tavi.pey.config import PeyIntegrationConfig
 
 _CLABE_18_RE = re.compile(r"(?<!\d)\d{18}(?!\d)")
 _PHONE_10_RE = re.compile(r"(?<!\d)\d{10}(?!\d)")
 _NON_DIGIT_RE = re.compile(r"[^0-9]+")
+_SAFE_ERROR_TYPE_RE = re.compile(r"^[A-Z0-9_]{1,40}$")
+_MIN_PUSH_EXPIRATION_SECONDS = 360
 
 IssueOutcomeStatus = Literal["issued", "outcome_unknown", "failed_pre_send"]
 
@@ -44,11 +47,29 @@ class PeyIssueResult:
     error_code: str | None = None
 
 
-def build_safe_concept(order_reference: str) -> str:
+def _extract_safe_provider_error_code(response: httpx.Response) -> str:
+    """Return HTTP status plus Pey's documented enum error.type (never raw messages or PII)."""
+    base = f"http_{response.status_code}"
+    try:
+        body = response.json()
+    except ValueError:
+        return base
+    if not isinstance(body, dict):
+        return base
+    err_obj = body.get("error")
+    if isinstance(err_obj, dict):
+        err_type = err_obj.get("type")
+        if isinstance(err_type, str) and _SAFE_ERROR_TYPE_RE.fullmatch(err_type.strip()):
+            return f"{base}:{err_type.strip()}"
+    return base
+
+
+def build_safe_concept(order_reference: str, *, purpose: RequestPurpose = "deposit") -> str:
     cleaned = re.sub(r"[^A-Za-z0-9 _-]", "", order_reference).strip()
     if not cleaned:
         cleaned = "TAVI"
-    concept = f"Anticipo {cleaned}"[:40]
+    prefix = "Saldo" if purpose == "balance" else "Anticipo"
+    concept = f"{prefix} {cleaned}"[:40]
     if "@" in concept or _CLABE_18_RE.search(concept) or _PHONE_10_RE.search(concept):
         raise ValidationError("Generated concept contains forbidden personal data pattern")
     return concept
@@ -74,6 +95,7 @@ class PeyQrIssuer:
         expiration_seconds: int,
         bank_account_id: str,
         opaque_metadata_ref: str,
+        purpose: RequestPurpose = "deposit",
     ) -> PeyIssueResult:
         if not bank_account_id.strip():
             raise ValidationError("bank_account_id is required for Pey QR issuance")
@@ -84,7 +106,7 @@ class PeyQrIssuer:
         )
         payload: dict[str, object] = {
             "amount": wire_amount,
-            "concept": build_safe_concept(order_reference),
+            "concept": build_safe_concept(order_reference, purpose=purpose),
             "expiration": expiration_seconds,
             "metadata": {"tavi_attempt_ref": opaque_metadata_ref},
         }
@@ -140,7 +162,7 @@ class PeyQrIssuer:
         if 400 <= response.status_code < 500 and response.status_code != 408:
             return PeyIssueResult(
                 status="failed_pre_send",
-                error_code=f"http_{response.status_code}",
+                error_code=_extract_safe_provider_error_code(response),
             )
 
         return PeyIssueResult(
@@ -157,6 +179,7 @@ class PeyQrIssuer:
         expiration_seconds: int,
         bank_account_id: str,
         opaque_metadata_ref: str,
+        purpose: RequestPurpose = "deposit",
     ) -> PeyIssueResult:
         """Send CoDi Push notification directly to payer's bank app (POST /codi/pn)."""
         if not bank_account_id.strip():
@@ -164,14 +187,11 @@ class PeyQrIssuer:
         clean_phone = validate_mx_payer_phone(payer_phone)
 
         amount_dec = cents_to_mxn_decimal(amount_cents)
-        wire_amount: object = (
-            float(amount_dec) if self._config.environment == "production" else str(amount_dec)
-        )
         payload: dict[str, object] = {
-            "amount": wire_amount,
+            "amount": float(amount_dec),
             "phoneNumber": clean_phone,
-            "concept": build_safe_concept(order_reference),
-            "expiration": expiration_seconds,
+            "concept": build_safe_concept(order_reference, purpose=purpose),
+            "expiration": max(_MIN_PUSH_EXPIRATION_SECONDS, expiration_seconds),
             "metadata": {"tavi_attempt_ref": opaque_metadata_ref},
         }
         if bank_account_id != "default":
@@ -208,20 +228,32 @@ class PeyQrIssuer:
                 return PeyIssueResult(status="outcome_unknown", error_code="invalid_json_201")
             if not isinstance(body, dict):
                 return PeyIssueResult(status="outcome_unknown", error_code="non_object_201")
-            raw_pn_id = body.get("id") or body.get("codiPnId") or body.get("pushNotificationId")
+            # Official Pey OpenAPI POST /codi/pn returns {"transactionId", "codiId"}.
+            raw_pn_id = (
+                body.get("transactionId")
+                or body.get("id")
+                or body.get("codiPnId")
+                or body.get("pushNotificationId")
+            )
             if not isinstance(raw_pn_id, str) or not raw_pn_id.strip():
                 return PeyIssueResult(status="outcome_unknown", error_code="missing_pn_id")
             pn_id = raw_pn_id.strip()
+            raw_codi_id = body.get("codiId")
+            codi_suffix = (
+                f":{raw_codi_id.strip()}"
+                if isinstance(raw_codi_id, str) and raw_codi_id.strip()
+                else ""
+            )
             return PeyIssueResult(
                 status="issued",
                 provider_qr_id=pn_id,
-                provider_qr_string=f"CODI_PUSH_SENT:{pn_id}",
+                provider_qr_string=f"CODI_PUSH_SENT:{pn_id}{codi_suffix}",
             )
 
         if 400 <= response.status_code < 500 and response.status_code != 408:
             return PeyIssueResult(
                 status="failed_pre_send",
-                error_code=f"http_{response.status_code}",
+                error_code=_extract_safe_provider_error_code(response),
             )
 
         return PeyIssueResult(
