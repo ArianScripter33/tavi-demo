@@ -2260,3 +2260,152 @@ def test_ya_pague_never_creates_second_request_and_offers_status_check(dsn: str)
     assert "JAMÁS llames a create_payment_request" in TAVI_CHAT_SYSTEM_PROMPT
     svg_uri = render_qr_data_uri("CODI_ISO_QUIET_ZONE_CHECK")
     assert svg_uri.startswith("data:image/svg+xml;base64,")
+
+
+def test_whatsapp_scannable_formatting_prompt_and_voice_asr_guidance() -> None:
+    """Verify WhatsApp mobile readability rules (bullets, spacing, emojis, ASR) stay intact."""
+    from tavi.chat.openrouter import TAVI_CHAT_SYSTEM_PROMPT
+
+    assert "1 línea en blanco" in TAVI_CHAT_SYSTEM_PROMPT
+    assert "viñetas con guion y espacio (`- `)" in TAVI_CHAT_SYSTEM_PROMPT
+    assert "emojis operativos sobrios" in TAVI_CHAT_SYSTEM_PROMPT
+    assert "*negritas*" in TAVI_CHAT_SYSTEM_PROMPT
+    assert "NUNCA uses doble asterisco Markdown" in TAVI_CHAT_SYSTEM_PROMPT
+    assert "nota de voz transcrita" in TAVI_CHAT_SYSTEM_PROMPT
+    assert "NUNCA uses el símbolo de dólar" in TAVI_CHAT_SYSTEM_PROMPT
+
+
+def test_openrouter_multi_order_creation_in_single_turn_and_idempotent_dedup(dsn: str) -> None:
+    """Two distinct orders in one turn persist both; identical retry in same turn deduplicates."""
+    import json
+
+    import httpx
+
+    from tavi.chat.config import OpenRouterConfig
+    from tavi.chat.deterministic import DeterministicChatAgent
+    from tavi.chat.openrouter import OpenRouterChatAgent
+    from tavi.identity.service import IdentityService
+    from tavi.orders.service import OrderService
+
+    identity = IdentityService(dsn)
+    orders_svc = OrderService(dsn, identity)
+    identity.create_shop(
+        shop_id="shop-batch-test",
+        name="Estudio Batch",
+        active_bank_account_id="ba-batch-1",
+        bank_account_active=True,
+        masked_destination="****1122",
+    )
+    identity.create_person(
+        person_id="owner-batch",
+        external_issuer="https://tavi.test",
+        external_sub="owner-batch",
+        display_name="Karla",
+    )
+    identity.add_membership(shop_id="shop-batch-test", person_id="owner-batch", role="owner")
+    _, tok, _ = identity.create_web_session(shop_id="shop-batch-test", person_id="owner-batch")
+    actor, _ = identity.authenticate_web_session(tok)
+
+    round_num = 0
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal round_num
+        round_num += 1
+        if round_num == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": "call_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "create_order",
+                                            "arguments": json.dumps(
+                                                {
+                                                    "customer_alias": "Majo",
+                                                    "product": "Uñas acrílicas",
+                                                    "total_mxn": "450",
+                                                    "deposit_mxn": "150",
+                                                }
+                                            ),
+                                        },
+                                    },
+                                    {
+                                        "id": "call_2",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "create_order",
+                                            "arguments": json.dumps(
+                                                {
+                                                    "customer_alias": "Sofi",
+                                                    "product": "Blusa de lino",
+                                                    "total_mxn": "380",
+                                                    "deposit_mxn": "380",
+                                                }
+                                            ),
+                                        },
+                                    },
+                                    {
+                                        "id": "call_3_dup",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "create_order",
+                                            "arguments": json.dumps(
+                                                {
+                                                    "customer_alias": "Majo",
+                                                    "product": "Uñas acrílicas",
+                                                    "total_mxn": "450",
+                                                    "deposit_mxn": "150",
+                                                }
+                                            ),
+                                        },
+                                    },
+                                ],
+                            },
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": (
+                                "Listo, registré ambos pedidos:\n\n"
+                                "- ✅ *Majo* · Uñas acrílicas · MXN 450.00 (anticipo MXN 150.00)\n"
+                                "- ✅ *Sofi* · Blusa de lino · MXN 380.00"
+                            ),
+                        },
+                    }
+                ]
+            },
+        )
+
+    agent = OpenRouterChatAgent(
+        OpenRouterConfig(api_key="test-key", model="meta/muse-ember-1.1:free"),
+        orders_svc,
+        fallback=DeterministicChatAgent(orders_svc),
+        transport=httpx.MockTransport(_handler),
+    )
+    reply = agent.handle_turn(
+        actor=actor,
+        message="Apúntame a Majo uñas 450 con 150 y a Sofi blusa 380 pago completo.",
+        turn_id="batch-turn-1",
+    )
+    saved_orders = orders_svc.list_orders(actor=actor, limit=20, offset=0)
+    assert len(saved_orders) == 2
+    aliases = {str(o["customer_alias"]) for o in saved_orders}
+    assert aliases == {"Majo", "Sofi"}
+    assert "Majo" in str(reply["text"])
+    assert "Sofi" in str(reply["text"])

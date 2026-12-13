@@ -100,7 +100,25 @@ TAVI_CHAT_SYSTEM_PROMPT = (
     "Si pregunta cómo conectar otro agente, comparte /ficha (endpoint /mcp) para clientes MCP "
     "compatibles como Claude Code o Codex y aclara que catálogos cerrados (Muse o Alter) "
     "requieren conector verificado.\n"
-    "9. Responde en español neutro, claro, directo y conciso (máximo 5 líneas)."
+    "9. Formato legible y escaneable para WhatsApp (pantalla móvil):\n"
+    "   - Escribe en español neutro, claro y directo, evitando muros de texto.\n"
+    "   - Separa las ideas principales con 1 línea en blanco.\n"
+    "   - Cuando listes 2 o más pedidos, citas, saldos, proyecciones o pasos, usa viñetas con "
+    "guion y espacio (`- `) y emojis operativos sobrios (ej. ✅ confirmado, ⏳ pendiente, "
+    "📅 fecha/cita, 🧾 saldo/corte, 📲 cobro CoDi, 💡 sugerencia; máximo 1 emoji por bloque "
+    "o viñeta, sin saturar).\n"
+    "   - Usa *negritas* de WhatsApp con UN solo asterisco por lado (*folio*, *MXN 450.00*, "
+    "*título breve*). NUNCA uses doble asterisco Markdown (**texto**), tablas Markdown con "
+    "`|...|`, asteriscos alrededor de URLs ni rutas `/approve/...`.\n"
+    "   - Si te piden una tabla, corte de liquidez, proyección de flujo o agenda de citas sobre "
+    "los pedidos reales de PostgreSQL, preséntala como lista compacta por fecha o estado "
+    "(cobrado confirmado vs. anticipos pendientes vs. saldos por cobrar) calculada "
+    "exclusivamente con el bloque summary y filas de list_orders. Si piden sincronizar con "
+    "Google Calendar externo, editar/cancelar pedidos vía chat o timbrar CFDI 4.0, aclara "
+    "con honestidad que corresponde a Fase 2 y ofrece lo que sí puedes hacer hoy.\n"
+    "   - Si el mensaje parece nota de voz transcrita (con muletillas, sin puntuación o montos "
+    "escritos con letras como 'cuatrocientos cincuenta'), interpreta con precisión el monto "
+    "numérico y el servicio sin regañar al usuario."
 )
 
 _WEEKDAYS_ES: tuple[str, ...] = (
@@ -379,15 +397,6 @@ class OpenRouterChatAgent:
                 return json.dumps(format_chat_order(fresh), ensure_ascii=False)
 
             if name == "create_order":
-                if "created_order" in state:
-                    return json.dumps(format_chat_order(state["created_order"]), ensure_ascii=False)
-                ref = str(args.get("reference", "")).strip()
-                if not ref:
-                    existing_refs = {
-                        str(o["reference"]).upper()
-                        for o in self._orders.list_orders(actor=actor, limit=50, offset=0)
-                    }
-                    ref = _next_reference(existing_refs)
                 product = str(args.get("product", "")).strip()
                 alias = str(args.get("customer_alias", "Cliente")).strip() or "Cliente"
                 total_cents = mxn_decimal_to_cents(args.get("total_mxn"))
@@ -396,10 +405,48 @@ class OpenRouterChatAgent:
                 delivery_date = (
                     raw_date.strip() if isinstance(raw_date, str) and raw_date.strip() else None
                 )
+                created_orders: list[dict[str, Any]] = state.setdefault("created_orders", [])
+                created_keys: dict[tuple[str, str, int, int], dict[str, Any]] = state.setdefault(
+                    "created_order_keys", {}
+                )
+                dedup_key = (alias.lower(), product.lower(), total_cents, deposit_cents)
+                if dedup_key in created_keys:
+                    return json.dumps(
+                        format_chat_order(created_keys[dedup_key]), ensure_ascii=False
+                    )
+                if len(created_orders) >= 5:
+                    return json.dumps(
+                        {
+                            "error": "batch_limit_reached",
+                            "max_per_turn": 5,
+                            "message": (
+                                "Límite de 5 pedidos nuevos por turno alcanzado. Confirma estos "
+                                "pedidos y pide al usuario enviar los restantes en el siguiente "
+                                "mensaje."
+                            ),
+                        },
+                        ensure_ascii=False,
+                    )
+                ref = str(args.get("reference", "")).strip()
+                if not ref:
+                    existing_refs = {
+                        str(o["reference"]).upper()
+                        for o in self._orders.list_orders(actor=actor, limit=50, offset=0)
+                    }
+                    ref = _next_reference(existing_refs)
+                item_idx = len(created_orders)
+                item_command = (
+                    command
+                    if item_idx == 0
+                    else ChatOrderCommand(
+                        order_id=f"{command.order_id[:44]}_i{item_idx}",
+                        fingerprint=command.fingerprint,
+                    )
+                )
                 created = create_chat_order(
                     self._orders,
                     actor=actor,
-                    command=command,
+                    command=item_command,
                     reference=ref,
                     product=product,
                     total_cents=total_cents,
@@ -408,7 +455,9 @@ class OpenRouterChatAgent:
                     delivery_date=delivery_date,
                 )
                 traces.append(f"MCP · create_order → {created['reference']} · OK")
-                state["created_order"] = created
+                created_orders.append(created)
+                created_keys[dedup_key] = created
+                state.setdefault("created_order", created)
                 return json.dumps(format_chat_order(created), ensure_ascii=False)
 
             if name == "create_payment_request":
@@ -632,7 +681,8 @@ class OpenRouterChatAgent:
                 saved["approval_card"] = state["approval_card"]
                 saved.pop("actions", None)
             if traces:
-                saved["mcp_trace"] = " · ".join(traces[-2:])
+                trace_count = max(2, len(state.get("created_orders", [])))
+                saved["mcp_trace"] = " · ".join(traces[-trace_count:])
             return saved
 
         if not final_text and "approval_card" in state:
