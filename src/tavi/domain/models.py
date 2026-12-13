@@ -122,3 +122,16 @@ class PaymentAppliedNotice:
     deposit_applied_cents: int
     transaction_id: str
     ready_to_prepare: bool
+
+
+@dataclass(frozen=True)
+class IssuanceCompletedNotice:
+    shop_id: str
+    order_id: str
+    reference: str
+    customer_alias: str
+    product: str
+    amount_cents: int
+    purpose: RequestPurpose
+    provider_qr_id: str
+    provider_qr_string: str

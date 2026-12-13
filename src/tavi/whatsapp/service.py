@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import io
 import json
 import re
 import time
 import uuid
 from typing import Any, Literal, cast
 
+import segno
 from psycopg.errors import UniqueViolation
 
 from tavi.db.connection import open_connection, transaction
@@ -16,7 +18,12 @@ from tavi.domain.errors import (
     NotFoundError,
     ValidationError,
 )
-from tavi.domain.models import ActorContext, PaymentAppliedNotice, Role
+from tavi.domain.models import (
+    ActorContext,
+    IssuanceCompletedNotice,
+    PaymentAppliedNotice,
+    Role,
+)
 from tavi.domain.money import cents_to_mxn_decimal, mxn_decimal_to_cents
 from tavi.domain.ports import ChatAgentPort, OrderPort
 from tavi.domain.projections import to_public_example_orders
@@ -278,6 +285,94 @@ class WhatsAppChannelService:
                 delivered = delivered or helper_res.ok
 
         return delivered
+
+    def notify_issuance_completed(self, notice: IssuanceCompletedNotice) -> bool:
+        """Send forwardable QR PNG (2 bubbles) or Push CoDi confirmation to owner's WhatsApp."""
+        now = time.monotonic()
+        cutoff = now - self._notify_ttl_seconds
+        cached_owner = self._recent_owner_wa_ids.get(notice.shop_id)
+        if cached_owner is None:
+            return False
+        cand_owner_wa, recorded_at = cached_owner
+        if recorded_at < cutoff:
+            self._recent_owner_wa_ids.pop(notice.shop_id, None)
+            return False
+        owner_actor = self._resolve_linked_actor(cand_owner_wa)
+        if (
+            owner_actor is None
+            or owner_actor.shop_id != notice.shop_id
+            or owner_actor.role != "owner"
+        ):
+            self._recent_owner_wa_ids.pop(notice.shop_id, None)
+            return False
+
+        amount_mxn = cents_to_mxn_decimal(notice.amount_cents)
+        kind_label = "saldo" if notice.purpose == "balance" else "anticipo"
+        alias_clean = notice.customer_alias.strip()
+        alias_part = f" ({alias_clean})" if alias_clean else ""
+        session_hash = _canonical_session_wa_hash(cand_owner_wa)
+
+        if notice.provider_qr_string.startswith("CODI_PUSH_SENT:"):
+            push_body = (
+                f"Notificación Push CoDi enviada para {notice.reference}{alias_part} "
+                f"({notice.product} · {kind_label} MXN {amount_mxn}).\n"
+                "El aviso ya llegó directo a la app bancaria de tu cliente. En cuanto confirme "
+                "el pago, TAVI te avisará aquí y liberará Vista Cocina automáticamente."
+            )
+            res = self._client.send_text(to_wa_id=cand_owner_wa, body=push_body)
+            if res.ok:
+                self._save_session_turn(
+                    shop_id=notice.shop_id,
+                    session_hash=session_hash,
+                    user_msg=f"[Aprobación web] Push CoDi aprobado para {notice.reference}",
+                    assistant_msg=push_body,
+                )
+            return res.ok
+
+        buf = io.BytesIO()
+        try:
+            qr = segno.make(notice.provider_qr_string.strip(), error="m")
+            qr.save(buf, kind="png", scale=10, border=4)
+        except Exception:
+            return False
+        png_bytes = buf.getvalue()
+        safe_ref = re.sub(r"[^A-Za-z0-9_-]", "", notice.reference) or "tavi"
+        media_id = self._client.upload_media_png(
+            png_bytes=png_bytes,
+            filename=f"codi_{safe_ref}.png",
+        )
+        if media_id is None:
+            return False
+
+        owner_hint = (
+            f"QR CoDi aprobado para {notice.reference}{alias_part} "
+            f"({kind_label} · MXN {amount_mxn}).\n"
+            "Reenvía SOLO la siguiente imagen a tu cliente para que la pague desde su app "
+            "bancaria (CoDi → Pagar / Leer QR desde galería). Cuando el banco confirme el "
+            "abono, te aviso aquí automáticamente."
+        )
+        customer_caption = (
+            f"Pago CoDi · {notice.product} ({notice.reference}) · MXN {amount_mxn}\n"
+            "Abre tu app bancaria → CoDi → Pagar / Leer QR "
+            "(puedes seleccionar esta imagen desde tu galería)."
+        )
+        hint_res = self._client.send_text(to_wa_id=cand_owner_wa, body=owner_hint)
+        img_res = self._client.send_image_by_media_id(
+            to_wa_id=cand_owner_wa,
+            media_id=media_id,
+            caption=customer_caption,
+        )
+        if img_res.ok:
+            self._save_session_turn(
+                shop_id=notice.shop_id,
+                session_hash=session_hash,
+                user_msg=f"[Aprobación web] QR CoDi aprobado para {notice.reference}",
+                assistant_msg=(
+                    f"Envié a WhatsApp el QR CoDi de {notice.reference}{alias_part} "
+                    f"(MXN {amount_mxn}) listo para reenviar al cliente."
+                ),
+            )
+        return bool(hint_res.ok and img_res.ok)
 
     @property
     def verify_token(self) -> str:

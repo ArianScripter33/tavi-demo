@@ -133,6 +133,9 @@ def create_app(
             identity,
             orders,
             issuance=issuance,
+            on_issuance_completed=(
+                whatsapp_service.notify_issuance_completed if whatsapp_service is not None else None
+            ),
             enable_demo_login=enable_demo_login,
             pilot_origin=pilot_origin,
             secure_cookies=is_https,

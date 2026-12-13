@@ -856,6 +856,7 @@ class OrderService:
                     pr.expiration_seconds,
                     pr.state,
                     o.reference,
+                    o.customer_alias,
                     o.product,
                     o.ready_to_prepare
                 FROM payment_requests pr

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import html
+import logging
 import re
 import time
+from collections.abc import Callable
 from urllib.parse import quote, urlsplit
 
 from fastapi import APIRouter, Form, Query, Request
@@ -17,6 +19,7 @@ from tavi.domain.errors import (
     UncertainIssuanceError,
     ValidationError,
 )
+from tavi.domain.models import IssuanceCompletedNotice
 from tavi.domain.money import cents_to_mxn_decimal
 from tavi.domain.ports import IssuancePort
 from tavi.identity.service import IdentityService
@@ -31,6 +34,7 @@ from tavi.web.ui import (
     render_tagline_html,
 )
 
+_LOGGER = logging.getLogger(__name__)
 _DRAFT_REF_RE = re.compile(r"^drf_[A-Za-z0-9_-]{8,64}$")
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SAFE_RETURN_PATH_RE = re.compile(
@@ -80,6 +84,7 @@ def build_approve_router(
     orders: OrderService,
     *,
     issuance: IssuancePort | None = None,
+    on_issuance_completed: Callable[[IssuanceCompletedNotice], bool] | None = None,
     enable_demo_login: bool = False,
     pilot_origin: str | None = None,
     secure_cookies: bool = False,
@@ -478,8 +483,38 @@ def build_approve_router(
                 )
                 return HTMLResponse(content=err_body, status_code=exc.status_code)
             amount_mxn = cents_to_mxn_decimal(attempt.amount_cents)
+            sent_to_whatsapp = False
+            if (
+                on_issuance_completed is not None
+                and attempt.provider_qr_id
+                and attempt.provider_qr_string
+            ):
+                try:
+                    sent_to_whatsapp = bool(
+                        on_issuance_completed(
+                            IssuanceCompletedNotice(
+                                shop_id=actor.shop_id,
+                                order_id=str(pre_summary["order_id"]),
+                                reference=str(pre_summary["reference"]),
+                                customer_alias=str(pre_summary.get("customer_alias") or ""),
+                                product=str(pre_summary["product"]),
+                                amount_cents=attempt.amount_cents,
+                                purpose=attempt.purpose,
+                                provider_qr_id=attempt.provider_qr_id,
+                                provider_qr_string=attempt.provider_qr_string,
+                            )
+                        )
+                    )
+                except Exception:
+                    _LOGGER.warning("WhatsApp issuance delivery callback failed", exc_info=True)
             if attempt.provider_qr_id and attempt.provider_qr_string:
                 if attempt.provider_qr_string.startswith("CODI_PUSH_SENT:"):
+                    wa_note = (
+                        "<p class='tavi-note'><strong>También enviamos esta confirmación a tu "
+                        "WhatsApp de TAVI.</strong></p>"
+                        if sent_to_whatsapp
+                        else ""
+                    )
                     qr_info = (
                         "<div class='tavi-qr-box'>"
                         "<span class='tavi-pill tavi-pill-pending'>"
@@ -488,12 +523,19 @@ def build_approve_router(
                         "banco de tu cliente.</strong> Sin escanear QR y sin almacenar su "
                         "teléfono en TAVI. En cuanto confirme en su app bancaria, avisaremos "
                         "automáticamente en tu chat y a tu equipo.</p>"
+                        f"{wa_note}"
                         f"<p class='tavi-note'>Push emitido: "
                         f"<code>{html.escape(attempt.provider_qr_id)}</code></p>"
                         "</div>"
                     )
                 else:
                     qr_uri = render_qr_data_uri(attempt.provider_qr_string)
+                    wa_note = (
+                        "<p class='tavi-note'><strong>También enviamos este código QR listo "
+                        "para reenviar a tu WhatsApp de TAVI.</strong></p>"
+                        if sent_to_whatsapp
+                        else ""
+                    )
                     qr_info = (
                         "<div class='tavi-qr-box'>"
                         f"<img src='{qr_uri}' alt='Código QR CoDi' width='240' height='240'/>"
@@ -501,6 +543,7 @@ def build_approve_router(
                         "<p class='tavi-m0'><strong>Ahora sí ya puedes compartir este código QR "
                         "con tu cliente.</strong> Cuando el banco confirme el abono, TAVI avisará "
                         "en tu chat y actualizará cocina.</p>"
+                        f"{wa_note}"
                         f"{_codi_scan_instruction_html()}"
                         f"<p class='tavi-note'>QR emitido: "
                         f"<code>{html.escape(attempt.provider_qr_id)}</code></p>"

@@ -184,6 +184,78 @@ class WhatsAppCloudClient:
         }
         return self._post_message(payload)
 
+    def upload_media_png(
+        self,
+        *,
+        png_bytes: bytes,
+        filename: str = "tavi_codi_qr.png",
+    ) -> str | None:
+        """Upload a generated QR PNG to Meta WhatsApp Media API and return its media_id."""
+        endpoint = f"/{self._config.graph_api_version}/{self._config.phone_number_id}/media"
+        headers = {
+            "Authorization": f"Bearer {self._config.access_token}",
+            "Accept": "application/json",
+        }
+        timeout = httpx.Timeout(
+            connect=self._config.connect_timeout_seconds,
+            read=self._config.read_timeout_seconds,
+            write=self._config.connect_timeout_seconds,
+            pool=self._config.connect_timeout_seconds,
+        )
+        with httpx.Client(
+            base_url=self._config.base_url,
+            timeout=timeout,
+            transport=self._transport,
+        ) as client:
+            try:
+                response = client.post(
+                    endpoint,
+                    headers=headers,
+                    data={"messaging_product": "whatsapp", "type": "image/png"},
+                    files={"file": (filename, png_bytes, "image/png")},
+                )
+            except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+                _LOGGER.warning("WhatsApp media upload error=%s", type(exc).__name__)
+                return None
+
+        if 200 <= response.status_code < 300:
+            try:
+                data = response.json()
+            except ValueError:
+                return None
+            if isinstance(data, dict) and isinstance(data.get("id"), str) and data["id"].strip():
+                return str(data["id"]).strip()
+            return None
+
+        meta_code, meta_subcode = _extract_meta_error_codes(response)
+        _LOGGER.warning(
+            "WhatsApp media upload failed status=%s meta_code=%s subcode=%s",
+            response.status_code,
+            meta_code,
+            meta_subcode,
+        )
+        return None
+
+    def send_image_by_media_id(
+        self,
+        *,
+        to_wa_id: str,
+        media_id: str,
+        caption: str = "",
+    ) -> WhatsAppOutboundResult:
+        cleaned_to = normalize_wa_id(to_wa_id)
+        image_obj: dict[str, Any] = {"id": media_id.strip()}
+        if caption.strip():
+            image_obj["caption"] = caption.strip()[:1024]
+        payload: dict[str, Any] = {
+            "messaging_product": "whatsapp",
+            "recipient_type": "individual",
+            "to": cleaned_to,
+            "type": "image",
+            "image": image_obj,
+        }
+        return self._post_message(payload)
+
     def send_reply_buttons(
         self,
         *,

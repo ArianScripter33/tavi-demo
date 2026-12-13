@@ -1306,3 +1306,153 @@ def test_whatsapp_session_memory_media_footer_cache_and_approve_html_recovery(ds
     assert qr_page.status_code == 200
     assert "qr_sib_1" in qr_page.text
     assert "data:image/svg+xml;base64," in qr_page.text
+
+
+def test_approve_emits_qr_png_and_push_confirmation_to_whatsapp(dsn: str) -> None:
+    """Approving QR/Push on /approve/{id} sends forwardable QR PNG or Push alert to WhatsApp."""
+    ensure_synthetic_demo_seeded(dsn)
+    identity = IdentityService(dsn)
+    orders = OrderService(dsn, identity)
+    _, owner_tok, owner_csrf = identity.create_web_session(
+        shop_id="obrador-A", person_id="duena-ficticia"
+    )
+    owner_actor, _ = identity.authenticate_web_session(owner_tok)
+    owner_grant_id, _ = identity.grant_client(
+        shop_id="obrador-A",
+        person_id="duena-ficticia",
+        client_name="wa-qr-push-delivery",
+        scopes=["orders:read", "orders:write", "requests:prepare", "members:manage"],
+    )
+
+    wa_media_uploads: list[bytes] = []
+    wa_messages: list[dict[str, object]] = []
+
+    def _wa_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/media"):
+            wa_media_uploads.append(request.content)
+            return httpx.Response(200, json={"id": f"media_qr_{len(wa_media_uploads)}"})
+        parsed = json.loads(request.content.decode("utf-8"))
+        wa_messages.append(parsed)
+        return httpx.Response(200, json={"messages": [{"id": f"wamid.qr.{len(wa_messages)}"}]})
+
+    wa_access_val = "synthetic-wa-qr-access"
+    wa_app_val = "synthetic-wa-qr-app"
+    wa_verify_val = "synthetic-wa-qr-verify"
+    wa_cfg = WhatsAppCloudConfig(
+        phone_number_id="1565232383329547",
+        access_token=wa_access_val,
+        app_secret=wa_app_val,
+        verify_token=wa_verify_val,
+        base_url="https://graph.synthetic.local",
+    )
+    wa_service = WhatsAppChannelService(
+        dsn,
+        config=wa_cfg,
+        orders=orders,
+        client=WhatsAppCloudClient(wa_cfg, transport=httpx.MockTransport(_wa_handler)),
+        public_base_url="https://tavi.example.mx",
+    )
+    link = wa_service.link_phone(
+        actor=owner_actor,
+        person_id="duena-ficticia",
+        client_grant_id=owner_grant_id,
+        wa_id="525600001234",
+    )
+    wa_service.register_owner_notify_target(shop_id="obrador-A", wa_id="525600001234")
+
+    def _pey_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/codi/qr":
+            return httpx.Response(
+                201,
+                json={"id": "qr_wa_001", "qrString": "CODI_QR_FOR_WHATSAPP_PNG_001"},
+            )
+        assert request.url.path == "/codi/pn"
+        return httpx.Response(201, json={"id": "pn_wa_002", "status": "PENDING"})
+
+    pey_cfg = PeyIntegrationConfig(
+        environment="production",
+        integration_id="pey-wa-qr",
+        base_url="https://api.pey.synthetic",
+        api_key="sk_synthetic_wa_qr",
+        webhook_secret="whsec_" + base64.b64encode(b"wa-qr-webhook-secret-32-bytes!!").decode(),
+    )
+    issuance = IssuanceService(
+        dsn,
+        identity,
+        PeyQrIssuer(pey_cfg, transport=httpx.MockTransport(_pey_handler)),
+    )
+    app = create_app(
+        dsn,
+        issuance=issuance,
+        whatsapp_service=wa_service,
+        public_base_url="https://tavi.example.mx",
+    )
+    client = TestClient(app)
+    client.cookies.set(SESSION_COOKIE_NAME, owner_tok)
+
+    # 1. Approve QR for A17 -> uploads PNG to Meta /media & sends 2 forwardable bubbles to owner.
+    req_qr = orders.create_payment_request(
+        actor=owner_actor,
+        order_id="A17",
+        order_revision=1,
+        idempotency_key="req-wa-qr-a17",
+    )
+    r_qr = client.post(
+        f"/approve/{req_qr['request_id']}",
+        data={"csrf_token": owner_csrf, "delivery_mode": "qr"},
+    )
+    assert r_qr.status_code == 200
+    assert "También enviamos este código QR listo para reenviar a tu WhatsApp" in r_qr.text
+    assert len(wa_media_uploads) == 1
+    assert b"\x89PNG" in wa_media_uploads[0]
+    assert len(wa_messages) == 2
+    assert wa_messages[0]["type"] == "text"
+    assert "Reenvía SOLO la siguiente imagen" in str(wa_messages[0]["text"]["body"])  # type: ignore[index]
+    assert wa_messages[1]["type"] == "image"
+    assert wa_messages[1]["image"]["id"] == "media_qr_1"  # type: ignore[index]
+    assert "A17" in str(wa_messages[1]["image"]["caption"])  # type: ignore[index]
+    assert "MXN 350.00" in str(wa_messages[1]["image"]["caption"])  # type: ignore[index]
+
+    # 2. Approve Push CoDi for B18 -> sends Push confirmation to WhatsApp without echoing phone.
+    req_pn = orders.create_payment_request(
+        actor=owner_actor,
+        order_id="B18",
+        order_revision=1,
+        idempotency_key="req-wa-pn-b18",
+    )
+    r_pn = client.post(
+        f"/approve/{req_pn['request_id']}",
+        data={
+            "csrf_token": owner_csrf,
+            "delivery_mode": "push",
+            "payer_phone": "5598765432",
+        },
+    )
+    assert r_pn.status_code == 200
+    assert "También enviamos esta confirmación a tu WhatsApp" in r_pn.text
+    assert len(wa_messages) == 3
+    push_text = str(wa_messages[2]["text"]["body"])  # type: ignore[index]
+    assert "Notificación Push CoDi enviada para B18" in push_text
+    assert "5598765432" not in push_text
+
+    # 3. Revoked WhatsApp link receives zero issuance notifications.
+    from tavi.domain.models import IssuanceCompletedNotice
+
+    wa_service.revoke_link(actor=owner_actor, link_id=str(link["link_id"]))
+    assert (
+        wa_service.notify_issuance_completed(
+            IssuanceCompletedNotice(
+                shop_id="obrador-A",
+                order_id="A17",
+                reference="A17",
+                customer_alias="Ana",
+                product="Pastel de chocolate",
+                amount_cents=35000,
+                purpose="deposit",
+                provider_qr_id="qr_revoked",
+                provider_qr_string="CODI_REVOKED",
+            )
+        )
+        is False
+    )
+    assert len(wa_messages) == 3
