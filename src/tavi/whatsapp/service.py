@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 import uuid
 from typing import Any, Literal, cast
@@ -33,6 +34,82 @@ _UNLINKED_BUTTONS: list[ReplyButton] = [
     ReplyButton(id="wa_connect_mcp", title="Conectar agentes"),
     ReplyButton(id="wa_start_web", title="Vincular negocio"),
 ]
+
+_CLABE_18_RE = re.compile(r"(?<!\d)\d{18}(?!\d)")
+_PHONE_10_RE = re.compile(r"(?<!\d)\d{10}(?!\d)")
+_INLINE_APPROVE_PATH_RE = re.compile(r"\*?/approve/req_[A-Za-z0-9_-]+\*?")
+_MCP_CONNECT_EXACT: frozenset[str] = frozenset(
+    {"mcp", "conectar agentes", "conectar mcp", "ficha mcp", "conectar agente"}
+)
+_MCP_CONNECT_VERB_RE = re.compile(
+    r"\b(?:conecta(?:r|me)?|vincula(?:r|me)?|instala(?:r)?|agregar|p[aá]same|dame|"
+    r"c[oó]mo\s+conecto|ay[uú]da(?:me)?\s+a\s+conectar)\b.{0,40}"
+    r"\b(?:mcp|agentes?|muse|alter|claude|codex|chatgpt)\b"
+)
+_BUSINESS_PROFILE_RE = re.compile(
+    r"(?:\b(?:me\s+dedico\s+a|mi\s+negocio\s+es(?:\s+de)?|tengo\s+un(?:a)?|"
+    r"trabajo\s+(?:en|como)|soy)\s+([^.!?\n]{3,90}))",
+    flags=re.IGNORECASE,
+)
+_RESET_MEMORY_COMMANDS: frozenset[str] = frozenset(
+    {
+        "reiniciar chat",
+        "limpiar memoria",
+        "borrar memoria",
+        "nueva conversacion",
+        "nueva conversación",
+        "reset chat",
+    }
+)
+
+
+def _canonical_session_wa_hash(wa_id: str) -> str:
+    """Map MX 521+10d and 52+10d to the same hashed session key (zero raw phones stored)."""
+    digits = re.sub(r"\D", "", wa_id)
+    if len(digits) == 13 and digits.startswith("521"):
+        digits = f"52{digits[3:]}"
+    return hash_wa_id(digits)
+
+
+def _redact_pii(text: str) -> str:
+    cleaned = _CLABE_18_RE.sub("[CLABE_REDACTADA]", text)
+    return _PHONE_10_RE.sub("[TEL_REDACTADO]", cleaned)
+
+
+def _is_mcp_connect_intent(lower: str) -> bool:
+    cleaned = lower.strip(" .!?¡¿")
+    if cleaned in _MCP_CONNECT_EXACT:
+        return True
+    if "mcp" in cleaned and not any(
+        neg in cleaned for neg in ("ya lo tengo", "ya tengo", "ya conect")
+    ):
+        return True
+    return bool(_MCP_CONNECT_VERB_RE.search(cleaned))
+
+
+def _extract_business_profile_snippet(raw_text: str) -> str | None:
+    redacted = _redact_pii(raw_text.strip())
+    match = _BUSINESS_PROFILE_RE.search(redacted)
+    if not match:
+        return None
+    snippet = match.group(0).strip(" .,;:!?¡¿")
+    # Avoid capturing generic non-business sentences like "soy el jefe" or "tengo un problema".
+    low = snippet.lower()
+    if any(
+        skip in low
+        for skip in (
+            "jefe",
+            "problema",
+            "duda",
+            "error",
+            "tavi",
+            "otros agentes",
+            "un pedido",
+            "una duda",
+        )
+    ):
+        return None
+    return snippet[:160]
 
 
 def _require_owner_channel_manager(actor: ActorContext) -> None:
@@ -278,11 +355,164 @@ class WhatsAppChannelService:
                 raise NotFoundError("WhatsApp channel link not found")
             revoked_hash = str(row["wa_id_hash"])
             revoked_person_id = str(row["person_id"])
+            conn.execute(
+                "DELETE FROM whatsapp_chat_turns WHERE shop_id = %s AND wa_id_hash = %s",
+                (actor.shop_id, revoked_hash),
+            )
 
         cached_owner = self._recent_owner_wa_ids.get(actor.shop_id)
         if cached_owner is not None and hash_wa_id(cached_owner[0]) == revoked_hash:
             self._recent_owner_wa_ids.pop(actor.shop_id, None)
         self._recent_helper_wa_ids.pop((actor.shop_id, revoked_person_id), None)
+
+    def _maybe_update_business_memory(self, *, shop_id: str, raw_text: str) -> None:
+        snippet = _extract_business_profile_snippet(raw_text)
+        if not snippet:
+            return
+        with transaction(self._dsn) as conn:
+            conn.execute(
+                """
+                INSERT INTO shop_business_memory (shop_id, business_profile, updated_at)
+                VALUES (%s, %s, NOW())
+                ON CONFLICT (shop_id) DO UPDATE
+                SET business_profile = EXCLUDED.business_profile,
+                    updated_at = NOW()
+                """,
+                (shop_id, snippet),
+            )
+
+    def _load_session_history(
+        self,
+        *,
+        shop_id: str,
+        session_hash: str,
+        include_business_memory: bool,
+    ) -> list[dict[str, str]]:
+        history: list[dict[str, str]] = []
+        conn = open_connection(self._dsn)
+        try:
+            if include_business_memory:
+                mem = conn.execute(
+                    """
+                    SELECT business_profile, operational_notes
+                    FROM shop_business_memory
+                    WHERE shop_id = %s
+                    """,
+                    (shop_id,),
+                ).fetchone()
+                if mem is not None:
+                    parts = [
+                        str(mem["business_profile"]).strip(),
+                        str(mem["operational_notes"]).strip(),
+                    ]
+                    note = " | ".join(p for p in parts if p)
+                    if note:
+                        history.append(
+                            {
+                                "role": "user",
+                                "content": f"[Memoria persistente del negocio]: {note}",
+                            }
+                        )
+                        history.append(
+                            {
+                                "role": "assistant",
+                                "content": "Contexto del negocio registrado.",
+                            }
+                        )
+            rows = conn.execute(
+                """
+                SELECT role, content
+                FROM whatsapp_chat_turns
+                WHERE shop_id = %s
+                  AND wa_id_hash = %s
+                  AND created_at > NOW() - INTERVAL '12 hours'
+                ORDER BY id DESC
+                LIMIT 12
+                """,
+                (shop_id, session_hash),
+            ).fetchall()
+        finally:
+            conn.close()
+
+        for row in reversed(rows):
+            history.append({"role": str(row["role"]), "content": str(row["content"])})
+        return history
+
+    def _save_session_turn(
+        self,
+        *,
+        shop_id: str,
+        session_hash: str,
+        user_msg: str,
+        assistant_msg: str,
+    ) -> None:
+        safe_user = _redact_pii(user_msg.strip())[:900]
+        safe_assistant = _redact_pii(assistant_msg.strip())[:900]
+        if not safe_user or not safe_assistant:
+            return
+        with transaction(self._dsn) as conn:
+            conn.execute(
+                """
+                INSERT INTO whatsapp_chat_turns (shop_id, wa_id_hash, role, content)
+                VALUES (%s, %s, 'user', %s), (%s, %s, 'assistant', %s)
+                """,
+                (shop_id, session_hash, safe_user, shop_id, session_hash, safe_assistant),
+            )
+            conn.execute(
+                """
+                DELETE FROM whatsapp_chat_turns
+                WHERE shop_id = %s
+                  AND wa_id_hash = %s
+                  AND id NOT IN (
+                      SELECT id FROM whatsapp_chat_turns
+                      WHERE shop_id = %s AND wa_id_hash = %s
+                      ORDER BY id DESC
+                      LIMIT 40
+                  )
+                """,
+                (shop_id, session_hash, shop_id, session_hash),
+            )
+
+    def _clear_session_memory(
+        self,
+        *,
+        shop_id: str,
+        session_hash: str,
+        clear_business_profile: bool,
+    ) -> None:
+        with transaction(self._dsn) as conn:
+            conn.execute(
+                "DELETE FROM whatsapp_chat_turns WHERE shop_id = %s AND wa_id_hash = %s",
+                (shop_id, session_hash),
+            )
+            if clear_business_profile:
+                conn.execute(
+                    "DELETE FROM shop_business_memory WHERE shop_id = %s",
+                    (shop_id,),
+                )
+
+    def _handle_non_text_media(self, msg: InboundWhatsAppMessage) -> bool:
+        if msg.message_type in {"audio", "voice"}:
+            self._client.send_text(
+                to_wa_id=msg.from_wa_id,
+                body=(
+                    "Recibí tu nota de voz. En esta versión beta atiendo por mensaje de texto "
+                    "para cuidar precisión en montos y folios (el soporte nativo de notas de voz "
+                    "entra en Fase 2). Escríbeme tu pedido o consulta aquí."
+                ),
+            )
+            return True
+        if msg.message_type in {"image", "document", "video", "sticker"} and not msg.text.strip():
+            self._client.send_text(
+                to_wa_id=msg.from_wa_id,
+                body=(
+                    "Recibí tu archivo/imagen. Por seguridad, TAVI nunca libera pedidos con "
+                    "capturas de pago editables (solo abonos confirmados directamente por "
+                    "Pey/Banxico). Escríbeme por texto qué pedido quieres registrar o consultar."
+                ),
+            )
+            return True
+        return False
 
     def _claim_inbound_wamid(self, msg: InboundWhatsAppMessage) -> bool:
         sender_hash = hash_wa_id(msg.from_wa_id)
@@ -430,6 +660,8 @@ class WhatsAppChannelService:
         self._handle_linked(msg, actor)
 
     def _handle_unlinked(self, msg: InboundWhatsAppMessage) -> None:
+        if self._handle_non_text_media(msg):
+            return
         lower = msg.text.strip().lower()
         btn = msg.interactive_id
 
@@ -440,7 +672,7 @@ class WhatsAppChannelService:
             )
             return
 
-        if btn == "wa_connect_mcp" or any(k in lower for k in ("mcp", "agente", "conectar")):
+        if btn == "wa_connect_mcp" or _is_mcp_connect_intent(lower):
             self._send_mcp_connect_messages(msg.from_wa_id)
             return
 
@@ -490,12 +722,40 @@ class WhatsAppChannelService:
                 person_id=actor.person_id,
                 wa_id=msg.from_wa_id,
             )
+        if self._handle_non_text_media(msg):
+            return
         raw_text = msg.text.strip()
         lower = raw_text.lower()
         btn = msg.interactive_id
+        session_hash = _canonical_session_wa_hash(msg.from_wa_id)
 
-        if btn == "wa_connect_mcp" or any(k in lower for k in ("mcp", "agentes", "conectar")):
+        if lower in _RESET_MEMORY_COMMANDS:
+            self._clear_session_memory(
+                shop_id=actor.shop_id,
+                session_hash=session_hash,
+                clear_business_profile=(actor.role == "owner"),
+            )
+            self._client.send_text(
+                to_wa_id=msg.from_wa_id,
+                body=(
+                    "Memoria de conversación reiniciada. Tus pedidos y cobros en PostgreSQL "
+                    "siguen intactos. ¿Cómo empezamos?"
+                ),
+            )
+            return
+
+        if actor.role == "owner" and raw_text:
+            self._maybe_update_business_memory(shop_id=actor.shop_id, raw_text=raw_text)
+
+        if btn == "wa_connect_mcp" or _is_mcp_connect_intent(lower):
             self._send_mcp_connect_messages(msg.from_wa_id)
+            if actor.role == "owner" and raw_text:
+                self._save_session_turn(
+                    shop_id=actor.shop_id,
+                    session_hash=session_hash,
+                    user_msg=raw_text,
+                    assistant_msg="Compartí la ficha MCP en dos burbujas para conectar agentes.",
+                )
             return
 
         if btn == "wa_human_help" or any(k in lower for k in ("soporte", "humano")):
@@ -571,18 +831,35 @@ class WhatsAppChannelService:
     ) -> None:
         if self._chat_agent is None:
             return
+        session_hash = _canonical_session_wa_hash(msg.from_wa_id)
+        history = self._load_session_history(
+            shop_id=actor.shop_id,
+            session_hash=session_hash,
+            include_business_memory=(actor.role == "owner"),
+        )
         turn = self._chat_agent.handle_turn(
-            actor=actor, message=message, turn_id=f"whatsapp:{msg.wamid}"
+            actor=actor,
+            message=message,
+            history=history,
+            turn_id=f"whatsapp:{msg.wamid}",
         )
         lines: list[str] = []
         future_badge = turn.get("future_badge")
         if isinstance(future_badge, str) and future_badge.strip():
             lines.append(f"[{future_badge.strip()}]")
         text = str(turn.get("text", "")).strip()
+        card = turn.get("approval_card")
+        if isinstance(card, dict) and isinstance(card.get("approve_url"), str) and text:
+            text = _INLINE_APPROVE_PATH_RE.sub("el enlace seguro de abajo", text)
         if text:
             lines.append(text)
+
+        is_live_llm = (
+            hasattr(self._chat_agent, "last_fallback_reason")
+            and getattr(self._chat_agent, "last_fallback_reason", None) is None
+        )
         orders_list = turn.get("orders")
-        if isinstance(orders_list, list):
+        if isinstance(orders_list, list) and (not is_live_llm or not text):
             for o in orders_list[:8]:
                 if isinstance(o, dict):
                     lines.append(
@@ -590,15 +867,20 @@ class WhatsAppChannelService:
                         f"{o.get('product', '')} · Anticipo {o.get('deposit_mxn', '')} · "
                         f"{o.get('status_label', '')}"
                     )
-        card = turn.get("approval_card")
         if isinstance(card, dict) and isinstance(card.get("approve_url"), str):
             approve_url = f"{self._public_base_url}{card['approve_url']}"
             lines.append(
-                "TAVI nunca autoaprueba cobros desde el chat.\n"
-                f"Confirma en tu teléfono para generar el QR CoDi: {approve_url}"
+                "\nTAVI nunca autoaprueba cobros desde el chat.\n"
+                f"Confirma en tu teléfono para generar el QR o Push CoDi:\n{approve_url}"
             )
         body = "\n".join(lines).strip() or "No pude procesar tu mensaje. Escribe 'menu'."
         self._client.send_text(to_wa_id=msg.from_wa_id, body=body, preview_url=False)
+        self._save_session_turn(
+            shop_id=actor.shop_id,
+            session_hash=session_hash,
+            user_msg=message,
+            assistant_msg=text or body,
+        )
 
     def _reply_order_list(self, to_wa_id: str, actor: ActorContext) -> None:
         items = self._orders.list_orders(actor=actor, limit=20, offset=0)

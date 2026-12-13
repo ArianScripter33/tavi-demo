@@ -165,7 +165,7 @@ input:focus-visible + label {
 .tavi-shell {
   max-width: 680px;
   margin: 0 auto;
-  padding: 22px 18px 60px;
+  padding: 22px 18px calc(96px + env(safe-area-inset-bottom, 0px));
 }
 
 .tavi-shell-landing {
@@ -815,9 +815,11 @@ FAVICON_VERSION = _FAVICON_VERSION
 _CHAT_CSS_BYTES = (_STATIC_DIR / "tavi-chat.css").read_bytes()
 _CHAT_JS_BYTES = (_STATIC_DIR / "tavi-chat.js").read_bytes()
 _AVATAR_BYTES = (_STATIC_DIR / "tavi-avatar.svg").read_bytes()
+_APPROVE_JS_BYTES = (_STATIC_DIR / "tavi-approve.js").read_bytes()
 CHAT_CSS_VERSION = hashlib.sha256(_CHAT_CSS_BYTES).hexdigest()[:12]
 CHAT_JS_VERSION = hashlib.sha256(_CHAT_JS_BYTES).hexdigest()[:12]
 AVATAR_VERSION = hashlib.sha256(_AVATAR_BYTES).hexdigest()[:12]
+APPROVE_JS_VERSION = hashlib.sha256(_APPROVE_JS_BYTES).hexdigest()[:12]
 
 
 def render_tagline_html() -> str:
@@ -925,6 +927,14 @@ def build_static_assets_router() -> APIRouter:
         return Response(
             content=_AVATAR_BYTES,
             media_type="image/svg+xml",
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
+
+    @router.get("/static/tavi-approve.js")
+    def tavi_approve_js() -> Response:
+        return Response(
+            content=_APPROVE_JS_BYTES,
+            media_type="application/javascript; charset=utf-8",
             headers={"Cache-Control": "public, max-age=3600"},
         )
 

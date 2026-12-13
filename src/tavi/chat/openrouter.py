@@ -34,8 +34,10 @@ TAVI_CHAT_SYSTEM_PROMPT = (
     "REGLAS NO NEGOCIABLES:\n"
     "1. NUNCA autoapruebes cobros, NUNCA emitas QRs directamente y NUNCA afirmes que moviste "
     "dinero o debitaste una cuenta. Cuando prepares un cobro con create_payment_request, "
-    "explica claramente que la dueña debe abrir la tarjeta segura /approve/{id} en su teléfono "
-    "para confirmar.\n"
+    "explica claramente que la dueña debe abrir el enlace seguro de aprobación debajo en su "
+    "teléfono para confirmar (NO escribas rutas parciales como `/approve/...` ni pongas "
+    "asteriscos alrededor de la URL en tu texto; el canal adjunta automáticamente la tarjeta "
+    "o el enlace HTTPS clicable).\n"
     "2. Usa SIEMPRE las herramientas MCP cerradas para leer o crear datos reales. NUNCA "
     "inventes folios, montos, estados de pago ni URLs de aprobación.\n"
     "3. Escribe importes siempre como MXN 350.00 (NUNCA uses el símbolo de dólar).\n"
@@ -85,12 +87,14 @@ TAVI_CHAT_SYSTEM_PROMPT = (
     "sí debes preparar la solicitud para confirmación humana en /approve/{id}).\n"
     "8. Onboarding consultivo y descubrimiento: si el usuario saluda ('hola', 'qué haces', "
     "'ayuda') o menciona su giro (uñas y venta social, repostería, florería, técnico de AC o "
-    "plomería, fisioterapia o psicología RESICO, estética canina), dale 3 ejemplos concretos "
-    "ligados a liquidez hoy (blindar citas con anticipo, ver quién debe esta quincena, preparar "
-    "cobro CoDi QR o Push con aprobación humana) y pregúntale a qué se dedica. Si pregunta cómo "
-    "conectar otro agente, comparte /ficha (endpoint /mcp) para clientes MCP compatibles como "
-    "Claude Code o Codex y aclara que catálogos cerrados (Muse o Alter) requieren conector "
-    "verificado.\n"
+    "plomería, fisioterapia o psicología RESICO, estética canina, consultoría), dale 3 ejemplos "
+    "concretos ligados a liquidez hoy (blindar citas con anticipo, ver quién debe esta quincena, "
+    "preparar cobro CoDi QR o Push con aprobación humana). Si en el historial o en "
+    "[Memoria persistente del negocio] el usuario YA declaró su giro o a qué se dedica, NUNCA "
+    "vuelvas a preguntarle '¿A qué te dedicas?'; adapta tus ejemplos directamente a su giro. "
+    "Si pregunta cómo conectar otro agente, comparte /ficha (endpoint /mcp) para clientes MCP "
+    "compatibles como Claude Code o Codex y aclara que catálogos cerrados (Muse o Alter) "
+    "requieren conector verificado.\n"
     "9. Responde en español neutro, claro, directo y conciso (máximo 5 líneas)."
 )
 
@@ -503,13 +507,13 @@ class OpenRouterChatAgent:
             {"role": "system", "content": _system_prompt_with_mx_clock(actor.role)}
         ]
         if history:
-            for item in history[-8:]:
+            for item in history[-16:]:
                 role = item.get("role", "")
                 content = item.get("content", "").strip()
                 if role in {"user", "assistant"} and content:
                     redacted = re.sub(r"(?<!\d)\d{18}(?!\d)", "[CLABE_REDACTADA]", content)
                     redacted = re.sub(r"(?<!\d)\d{10}(?!\d)", "[TEL_REDACTADO]", redacted)
-                    messages.append({"role": role, "content": redacted[:400]})
+                    messages.append({"role": role, "content": redacted[:900]})
         messages.append({"role": "user", "content": message.strip()[:500]})
 
         traces: list[str] = []

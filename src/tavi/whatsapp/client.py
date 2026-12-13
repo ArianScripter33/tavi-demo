@@ -75,6 +75,7 @@ class WhatsAppCloudClient:
     ) -> None:
         self._config = config
         self._transport = transport
+        self._resolved_recipients: dict[str, str] = {}
 
     def _post_message(
         self,
@@ -82,6 +83,10 @@ class WhatsAppCloudClient:
         *,
         _allow_mx_retry: bool = True,
     ) -> WhatsAppOutboundResult:
+        raw_to_initial = payload.get("to")
+        if isinstance(raw_to_initial, str) and raw_to_initial in self._resolved_recipients:
+            payload = {**payload, "to": self._resolved_recipients[raw_to_initial]}
+            _allow_mx_retry = False
         endpoint = f"/{self._config.graph_api_version}/{self._config.phone_number_id}/messages"
         headers = {
             "Authorization": f"Bearer {self._config.access_token}",
@@ -125,10 +130,13 @@ class WhatsAppCloudClient:
             if isinstance(raw_to, str):
                 fallback_to = _mx_fallback_recipient(raw_to)
                 if fallback_to is not None:
-                    return self._post_message(
+                    retry_res = self._post_message(
                         {**payload, "to": fallback_to},
                         _allow_mx_retry=False,
                     )
+                    if retry_res.ok:
+                        self._resolved_recipients[raw_to] = fallback_to
+                    return retry_res
 
         meta_code, meta_subcode = _extract_meta_error_codes(response)
         _LOGGER.warning(
@@ -211,7 +219,7 @@ class WhatsAppCloudClient:
         if header is not None:
             interactive["header"] = {"type": "text", "text": header}
         if footer is not None:
-            interactive["footer"] = {"type": "text", "text": footer}
+            interactive["footer"] = {"text": footer}
 
         payload: dict[str, Any] = {
             "messaging_product": "whatsapp",

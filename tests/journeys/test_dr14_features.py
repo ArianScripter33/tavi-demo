@@ -1031,3 +1031,278 @@ def test_simula_post_holdout_microfixes(dsn: str) -> None:
     assert "sin repetir, confirmar ni negar el folio consultado" in _system_prompt_with_mx_clock(
         "kitchen"
     )
+
+
+def test_whatsapp_session_memory_media_footer_cache_and_approve_html_recovery(dsn: str) -> None:
+    """Permanent regressions for live C6 screen-recording findings (Dec 12, 2026)."""
+    import hashlib
+    import hmac
+
+    from tavi.chat.config import OpenRouterConfig
+    from tavi.chat.openrouter import OpenRouterChatAgent
+    from tavi.domain.errors import UncertainIssuanceError
+
+    ensure_synthetic_demo_seeded(dsn)
+    identity = IdentityService(dsn)
+    orders = OrderService(dsn, identity)
+    _, owner_tok, owner_csrf = identity.create_web_session(
+        shop_id="obrador-A", person_id="duena-ficticia"
+    )
+    owner_actor, _ = identity.authenticate_web_session(owner_tok)
+    owner_grant_id, _ = identity.grant_client(
+        shop_id="obrador-A",
+        person_id="duena-ficticia",
+        client_name="wa-mem-test",
+        scopes=["orders:read", "orders:write", "requests:prepare", "members:manage"],
+    )
+
+    wa_requests: list[dict[str, object]] = []
+    mx_400_count = {"n": 0}
+
+    def _wa_handler(request: httpx.Request) -> httpx.Response:
+        parsed = json.loads(request.content.decode("utf-8"))
+        wa_requests.append(parsed)
+        if parsed.get("to") == "5215663984554":
+            mx_400_count["n"] += 1
+            return httpx.Response(400, json={"error": {"code": 131030, "message": "not in list"}})
+        # Enforce Meta v27.0 interactive footer schema strictly (NO 'type' key in footer).
+        if parsed.get("type") == "interactive":
+            inter = parsed.get("interactive", {})
+            if isinstance(inter, dict) and "footer" in inter:
+                assert "type" not in inter["footer"]
+                assert isinstance(inter["footer"].get("text"), str)
+        return httpx.Response(200, json={"messages": [{"id": f"wamid.mem.{len(wa_requests)}"}]})
+
+    wa_app_val = "synthetic-wa-mem-app"
+    wa_access_val = "synthetic-wa-mem-access"
+    wa_verify_val = "synthetic-wa-mem-verify"
+    wa_cfg = WhatsAppCloudConfig(
+        phone_number_id="1565232383329547",
+        access_token=wa_access_val,
+        app_secret=wa_app_val,
+        verify_token=wa_verify_val,
+        base_url="https://graph.synthetic.local",
+    )
+
+    or_payloads: list[dict[str, object]] = []
+
+    def _or_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        or_payloads.append(body)
+        last_user = str(body["messages"][-1]["content"])
+        if "A17" in last_user or "Qr de anticipo" in last_user:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": (
+                                    "Perfecto, sigo con el contexto de tu consultoría y A17."
+                                ),
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "Listo, recibido para tu consultoría.",
+                        },
+                        "finish_reason": "stop",
+                    }
+                ]
+            },
+        )
+
+    or_agent = OpenRouterChatAgent(
+        OpenRouterConfig(api_key="sk-or-synthetic", model="meta/muse-ember-1.1:free"),
+        orders,
+        transport=httpx.MockTransport(_or_handler),
+    )
+    wa_service = WhatsAppChannelService(
+        dsn,
+        config=wa_cfg,
+        orders=orders,
+        client=WhatsAppCloudClient(wa_cfg, transport=httpx.MockTransport(_wa_handler)),
+        public_base_url="https://tavi.example.mx",
+        chat_agent=or_agent,
+    )
+    wa_service.link_phone(
+        actor=owner_actor,
+        person_id="duena-ficticia",
+        client_grant_id=owner_grant_id,
+        wa_id="5215663984554",
+    )
+
+    def _deliver(wamid: str, msg_obj: dict[str, object]) -> None:
+        raw = json.dumps(
+            {
+                "object": "whatsapp_business_account",
+                "entry": [
+                    {
+                        "id": "waba_mem",
+                        "changes": [
+                            {
+                                "field": "messages",
+                                "value": {
+                                    "messaging_product": "whatsapp",
+                                    "metadata": {"phone_number_id": "1565232383329547"},
+                                    "messages": [
+                                        {
+                                            "id": wamid,
+                                            "from": "5215663984554",
+                                            "timestamp": "1765500000",
+                                            **msg_obj,
+                                        }
+                                    ],
+                                },
+                            }
+                        ],
+                    }
+                ],
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        sig = "sha256=" + hmac.new(wa_app_val.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+        wa_service.handle_webhook(raw_body=raw, signature_header=sig)
+
+    # 1. Compound message saves business vertical ("consultoria") AND sends 2 MCP bubbles.
+    _deliver(
+        "wamid.m1",
+        {
+            "type": "text",
+            "text": {
+                "body": "Genial, me dedico a consultoria! puedes ayudarme a conectar a mis agentes?"
+            },
+        },
+    )
+    # 2. Conversational thanks mentioning "otros agentes" MUST NOT hijack to MCP bubbles.
+    _deliver(
+        "wamid.m2",
+        {"type": "text", "text": {"body": "Gracias! Ya lo tengo en lis otros agentes!"}},
+    )
+    assert len(or_payloads) == 1
+    serialized_first = json.dumps(or_payloads[0]["messages"], ensure_ascii=False)
+    assert "consultoria" in serialized_first.lower()
+    # Recipient cache: MX 521 -> 52 hit 400 ONCE on the very first message, 0 times afterward!
+    assert mx_400_count["n"] == 1
+
+    # 3. Follow-up turn receives prior turns in history (no Dory amnesia).
+    _deliver("wamid.m3", {"type": "text", "text": {"body": "Genera el Qr de anticipo"}})
+    assert len(or_payloads) == 2
+    serialized_second = json.dumps(or_payloads[1]["messages"], ensure_ascii=False)
+    assert "Gracias! Ya lo tengo en lis otros agentes!" in serialized_second
+    assert "consultoria" in serialized_second.lower()
+
+    # 4. Audio note & image receive clean beta text replies (no Meta 400 interactive crash).
+    _deliver("wamid.m4", {"type": "audio", "audio": {"id": "aud_1"}})
+    assert "nota de voz" in str(wa_requests[-1]["text"]["body"]).lower()  # type: ignore[index]
+    _deliver("wamid.m5", {"type": "image", "image": {"id": "img_1"}})
+    assert "capturas de pago editables" in str(wa_requests[-1]["text"]["body"]).lower()  # type: ignore[index]
+
+    # 5. Menu interactive buttons pass strict Meta v27.0 footer validation (no 'type' in footer).
+    _deliver("wamid.m6", {"type": "text", "text": {"body": "menu"}})
+    assert wa_requests[-1]["type"] == "interactive"
+
+    # 6. Reset command clears session memory cleanly.
+    _deliver("wamid.m7", {"type": "text", "text": {"body": "reiniciar chat"}})
+    assert "reiniciada" in str(wa_requests[-1]["text"]["body"]).lower()  # type: ignore[index]
+    _deliver("wamid.m8", {"type": "text", "text": {"body": "Hola de nuevo"}})
+    serialized_after_reset = json.dumps(or_payloads[-1]["messages"], ensure_ascii=False)
+    assert "consultoria" not in serialized_after_reset.lower()
+    assert "Gracias! Ya lo tengo" not in serialized_after_reset
+
+    # 7. POST /approve/{id} handles UncertainIssuanceError as branded HTML (never raw JSON)
+    #    and redirects 303 when the sibling request finishes emitting the QR.
+    req = orders.create_payment_request(
+        actor=owner_actor,
+        order_id="A17",
+        order_revision=1,
+        idempotency_key="req-approve-html-recovery",
+    )
+
+    class _FlakyInFlightIssuance:
+        def __init__(self, *, resolve_after_fail: bool) -> None:
+            self._resolve = resolve_after_fail
+
+        def approve_and_issue(
+            self,
+            *,
+            actor: object,
+            payment_request_id: str,
+            payer_phone: str | None = None,
+        ) -> object:
+            del actor, payer_phone
+            if self._resolve:
+                with open_connection(dsn) as conn, conn.transaction():
+                    conn.execute(
+                        """
+                        INSERT INTO approvals (
+                            id, payment_request_id, shop_id, order_id, order_revision,
+                            bank_account_id, amount_cents, currency, expiration_seconds,
+                            approved_by_person_id, status, consumed_at
+                        )
+                        VALUES (
+                            'apr_sib_1', %s, 'obrador-A', 'A17', 1,
+                            'cuenta-ficticia-A', 35000, 'MXN', 1800,
+                            'duena-ficticia', 'consumed', NOW()
+                        )
+                        """,
+                        (payment_request_id,),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO issuance_attempts (
+                            id, payment_request_id, approval_id, shop_id, order_id,
+                            order_revision, purpose, bank_account_id, amount_cents, currency,
+                            expiration_seconds, opaque_metadata_ref, status,
+                            provider_qr_id, provider_qr_string
+                        )
+                        VALUES (
+                            'att_sib_1', %s, 'apr_sib_1', 'obrador-A', 'A17',
+                            1, 'deposit', 'cuenta-ficticia-A', 35000, 'MXN',
+                            1800, 'tavi_ref_sib', 'issued',
+                            'qr_sib_1', 'CODI_QR_SIBLING_OK'
+                        )
+                        """,
+                        (payment_request_id,),
+                    )
+            raise UncertainIssuanceError("Previous issuance is in flight or outcome unknown")
+
+    # 7a. Genuine unresolved uncertain issuance -> branded HTML 409 (never JSON).
+    app_unresolved = create_app(dsn, issuance=_FlakyInFlightIssuance(resolve_after_fail=False))  # type: ignore[arg-type]
+    c1 = TestClient(app_unresolved)
+    c1.cookies.set(SESSION_COOKIE_NAME, owner_tok)
+    r_409 = c1.post(
+        f"/approve/{req['request_id']}",
+        data={"csrf_token": owner_csrf, "delivery_mode": "qr"},
+        follow_redirects=False,
+    )
+    assert r_409.status_code == 409
+    assert "text/html" in r_409.headers["content-type"]
+    assert "Emisión en verificación con Pey" in r_409.text
+    assert "Actualizar estado del QR" in r_409.text
+
+    # 7b. Sibling completes while in flight -> redirects 303 directly to rendered QR card!
+    app_resolved = create_app(dsn, issuance=_FlakyInFlightIssuance(resolve_after_fail=True))  # type: ignore[arg-type]
+    c2 = TestClient(app_resolved)
+    c2.cookies.set(SESSION_COOKIE_NAME, owner_tok)
+    r_303 = c2.post(
+        f"/approve/{req['request_id']}",
+        data={"csrf_token": owner_csrf, "delivery_mode": "qr"},
+        follow_redirects=False,
+    )
+    assert r_303.status_code == 303
+    assert r_303.headers["location"] == f"/approve/{req['request_id']}"
+    qr_page = c2.get(r_303.headers["location"])
+    assert qr_page.status_code == 200
+    assert "qr_sib_1" in qr_page.text
+    assert "data:image/svg+xml;base64," in qr_page.text

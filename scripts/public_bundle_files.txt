@@ -13,6 +13,7 @@ db/006_whatsapp.sql
 db/007_inbox_retry.sql
 db/008_pilot_web_sessions.sql
 db/009_balance_payment_applications.sql
+db/010_whatsapp_sessions.sql
 docs/CONTRACT.md
 docs/ENTREGA_PUBLICA.md
 docs/EVALUACION_SIMULA.md
@@ -79,6 +80,7 @@ src/tavi/web/qr_render.py
 src/tavi/web/security.py
 src/tavi/web/static/hero-taller.webp
 src/tavi/web/static/og-tavi.png
+src/tavi/web/static/tavi-approve.js
 src/tavi/web/static/tavi-avatar.svg
 src/tavi/web/static/tavi-chat.css
 src/tavi/web/static/tavi-chat.js

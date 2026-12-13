@@ -2,19 +2,34 @@ from __future__ import annotations
 
 import html
 import re
+import time
 from urllib.parse import quote, urlsplit
 
 from fastapi import APIRouter, Form, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
-from tavi.domain.errors import ForbiddenError, NotFoundError, UnauthorizedError, ValidationError
+from tavi.domain.errors import (
+    AccountInactiveError,
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    UnauthorizedError,
+    UncertainIssuanceError,
+    ValidationError,
+)
 from tavi.domain.money import cents_to_mxn_decimal
 from tavi.domain.ports import IssuancePort
 from tavi.identity.service import IdentityService
 from tavi.orders.service import OrderService
 from tavi.web.qr_render import render_qr_data_uri
 from tavi.web.security import SESSION_COOKIE_NAME, authenticate_bearer_or_web, http_origin
-from tavi.web.ui import ICON_QR, ICON_SHIELD, render_page, render_tagline_html
+from tavi.web.ui import (
+    APPROVE_JS_VERSION,
+    ICON_QR,
+    ICON_SHIELD,
+    render_page,
+    render_tagline_html,
+)
 
 _DRAFT_REF_RE = re.compile(r"^drf_[A-Za-z0-9_-]{8,64}$")
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -366,6 +381,7 @@ def build_approve_router(
             "<p class='tavi-note'>TAVI nunca retiene dinero. Tu cliente autorizará el pago "
             "directamente en su banco vía CoDi.</p>"
             "</section>"
+            f"<script src='/static/tavi-approve.js?v={APPROVE_JS_VERSION}' defer></script>"
         )
         body = render_page(
             title="TAVI · Confirmar emisión",
@@ -379,14 +395,14 @@ def build_approve_router(
         )
         return HTMLResponse(content=body, status_code=200)
 
-    @router.post("/approve/{request_id}", response_class=HTMLResponse)
+    @router.post("/approve/{request_id}", response_class=HTMLResponse, response_model=None)
     def submit_approval_screen(
         request: Request,
         request_id: str,
         csrf_token: str = Form(default=""),
         delivery_mode: str = Form(default="qr"),
         payer_phone: str = Form(default=""),
-    ) -> HTMLResponse:
+    ) -> HTMLResponse | RedirectResponse:
         actor, _ = authenticate_bearer_or_web(
             request,
             identity,
@@ -397,11 +413,70 @@ def build_approve_router(
         escaped_req_id = html.escape(request_id, quote=True)
         use_push = delivery_mode.strip().lower() == "push"
         if issuance is not None:
-            attempt = issuance.approve_and_issue(
-                actor=actor,
-                payment_request_id=request_id,
-                payer_phone=payer_phone if use_push else None,
-            )
+            pre_summary = orders.get_payment_request_summary(actor=actor, request_id=request_id)
+            if isinstance(pre_summary.get("provider_qr_id"), str) and isinstance(
+                pre_summary.get("provider_qr_string"), str
+            ):
+                return RedirectResponse(url=f"/approve/{request_id}", status_code=303)
+            try:
+                attempt = issuance.approve_and_issue(
+                    actor=actor,
+                    payment_request_id=request_id,
+                    payer_phone=payer_phone if use_push else None,
+                )
+            except UncertainIssuanceError:
+                for _ in range(7):
+                    time.sleep(0.4)
+                    polled = orders.get_payment_request_summary(actor=actor, request_id=request_id)
+                    if isinstance(polled.get("provider_qr_id"), str) and isinstance(
+                        polled.get("provider_qr_string"), str
+                    ):
+                        return RedirectResponse(url=f"/approve/{request_id}", status_code=303)
+                pending_content = (
+                    "<section class='tavi-card tavi-stack'>"
+                    "<span class='tavi-pill tavi-pill-review'>Emisión incierta</span>"
+                    "<h1 class='tavi-title'>Emisión en verificación con Pey</h1>"
+                    "<p class='tavi-note tavi-m0'>La solicitud anterior sigue en vuelo o en "
+                    "verificación con Pey. Por seguridad TAVI nunca duplica el cobro: toca "
+                    "<strong>Actualizar estado del QR</strong> en unos segundos para ver el "
+                    "código si ya fue emitido.</p>"
+                    "<div class='tavi-btn-row'>"
+                    f"<a class='tavi-btn tavi-btn-primary' href='/approve/{escaped_req_id}'>"
+                    "Actualizar estado del QR</a>"
+                    f"<a class='tavi-btn tavi-btn-outline' "
+                    f"href='/chat?approved_req={escaped_req_id}'>"
+                    "← Volver al chat de TAVI</a>"
+                    "</div>"
+                    "</section>"
+                )
+                pending_body = render_page(
+                    title="TAVI · Emisión en verificación",
+                    body_html=pending_content,
+                    header_right_html=(
+                        f"<a class='tavi-nav-link' href='/chat?approved_req={escaped_req_id}'>"
+                        "← Volver al chat</a>"
+                    ),
+                )
+                return HTMLResponse(content=pending_body, status_code=409)
+            except (ValidationError, AccountInactiveError, ConflictError) as exc:
+                err_content = (
+                    "<section class='tavi-card tavi-stack'>"
+                    "<span class='tavi-pill tavi-pill-review'>Revisa antes de continuar</span>"
+                    "<h1 class='tavi-title'>No se pudo completar la emisión</h1>"
+                    f"<p class='tavi-note tavi-m0'>{html.escape(str(exc))}</p>"
+                    "<div class='tavi-btn-row'>"
+                    f"<a class='tavi-btn tavi-btn-primary' href='/approve/{escaped_req_id}'>"
+                    "← Volver a la solicitud</a>"
+                    "<a class='tavi-btn tavi-btn-outline' href='/chat'>Volver al chat de TAVI</a>"
+                    "</div>"
+                    "</section>"
+                )
+                err_body = render_page(
+                    title="TAVI · Revisa la solicitud",
+                    body_html=err_content,
+                    header_right_html="<a class='tavi-nav-link' href='/chat'>← Volver al chat</a>",
+                )
+                return HTMLResponse(content=err_body, status_code=exc.status_code)
             amount_mxn = cents_to_mxn_decimal(attempt.amount_cents)
             if attempt.provider_qr_id and attempt.provider_qr_string:
                 if attempt.provider_qr_string.startswith("CODI_PUSH_SENT:"):
