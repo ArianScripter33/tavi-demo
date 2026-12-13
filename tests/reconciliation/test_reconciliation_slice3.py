@@ -462,3 +462,187 @@ def test_two_concurrent_workers_apply_and_release_exactly_once(dsn: str) -> None
     assert stats.in_review == []
     assert orders.get_order(actor=owner, order_id="A17")["ready_to_prepare"] is True
     assert orders.get_order(actor=owner, order_id="B18")["ready_to_prepare"] is False
+
+
+def test_active_fallback_reconciles_missed_webhook_and_keeps_failed_push_pending(
+    dsn: str,
+) -> None:
+    """Reproduces FRICCIONES_DEMO_13 #3: missed A17 webhook, late duplicate, failed B18 Push."""
+    cfg = _pey_config()
+    identity = IdentityService(dsn)
+    orders = OrderService(dsn, identity)
+    identity.create_shop(
+        shop_id="obrador-A",
+        name="Obrador A",
+        active_bank_account_id="cuenta-ficticia-A",
+        bank_account_active=True,
+        masked_destination="Cuenta ****1234",
+    )
+    identity.create_person(
+        person_id="duena-1",
+        external_issuer="https://accounts.google.com",
+        external_sub="owner-demo-13",
+        display_name="Sofía",
+    )
+    identity.create_person(
+        person_id="cocina-1",
+        external_issuer="https://accounts.google.com",
+        external_sub="kitchen-demo-13",
+        display_name="Beto",
+    )
+    identity.add_membership(shop_id="obrador-A", person_id="duena-1", role="owner")
+    identity.add_membership(shop_id="obrador-A", person_id="cocina-1", role="kitchen")
+    _, owner_tok, _owner_csrf = identity.create_web_session(
+        shop_id="obrador-A", person_id="duena-1"
+    )
+    owner, _ = identity.authenticate_web_session(owner_tok)
+    _, kitchen_tok, _ = identity.create_web_session(shop_id="obrador-A", person_id="cocina-1")
+    kitchen, _ = identity.authenticate_web_session(kitchen_tok)
+
+    orders.create_order(
+        actor=owner,
+        idempotency_key="demo13-a17",
+        order_id="A17",
+        reference="A17",
+        customer_alias="Ana",
+        product="Pastel de chocolate",
+        total_cents=2,
+        deposit_cents=1,
+        delivery_date="2026-12-13",
+    )
+    orders.create_order(
+        actor=owner,
+        idempotency_key="demo13-b18",
+        order_id="B18",
+        reference="B18",
+        customer_alias="Luis",
+        product="Pastel de vainilla",
+        total_cents=2,
+        deposit_cents=1,
+        delivery_date="2026-12-13",
+    )
+    identity.assign_order_to_person(shop_id="obrador-A", order_id="A17", person_id="cocina-1")
+
+    req_a = orders.create_payment_request(
+        actor=owner, idempotency_key="req-demo13-a17", order_id="A17", order_revision=1
+    )
+    req_b = orders.create_payment_request(
+        actor=owner, idempotency_key="req-demo13-b18", order_id="B18", order_revision=1
+    )
+
+    def issue_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/codi/qr":
+            return httpx.Response(201, json={"id": "qr-a17-live", "qrString": "CODI_QR_A17"})
+        if request.url.path == "/codi/pn":
+            return httpx.Response(200, json={"transactionId": "tx-b18-push", "codiId": "codi-b18"})
+        return httpx.Response(404)
+
+    issuance = IssuanceService(
+        dsn, identity, PeyQrIssuer(cfg, transport=httpx.MockTransport(issue_handler))
+    )
+    assert (
+        issuance.approve_and_issue(
+            actor=owner,
+            payment_request_id=req_a["request_id"],
+        ).status
+        == "issued"
+    )
+    assert (
+        issuance.approve_and_issue(
+            actor=owner,
+            payment_request_id=req_b["request_id"],
+            payer_phone="5512345678",
+        ).status
+        == "issued"
+    )
+
+    def tx_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/transaction/codi/qr/qr-a17-live":
+            return httpx.Response(200, json={"items": [{"id": "tx-a17-paid"}]})
+        if request.url.path == "/transaction/tx-a17-paid":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "tx-a17-paid",
+                    "payableId": "qr-a17-live",
+                    "payableType": "API_CODI_QR",
+                    "paymentMethod": "CODI",
+                    "status": "PAID",
+                    "currency": "MXN",
+                    "bankAccountId": "cuenta-ficticia-A",
+                    "amount": "0.01",
+                },
+            )
+        if request.url.path == "/transaction/tx-b18-push":
+            # Bank returned "Operación no realizada" (FAILED) -> must NEVER mark B18 paid.
+            return httpx.Response(
+                200,
+                json={
+                    "id": "tx-b18-push",
+                    "payableId": "pn-b18-internal",
+                    "payableType": "API_CODI_PN",
+                    "paymentMethod": "CODI",
+                    "status": "FAILED",
+                    "currency": "MXN",
+                    "bankAccountId": "cuenta-ficticia-A",
+                    "amount": "0.01",
+                },
+            )
+        return httpx.Response(404)
+
+    notices: list[str] = []
+    worker = ReconciliationWorker(
+        dsn,
+        cfg,
+        PeyTransactionClient(cfg, transport=httpx.MockTransport(tx_handler)),
+        on_payment_applied=lambda n: notices.append(n.reference),
+    )
+
+    # 1) Missed webhook -> active fallback poll reconciles A17 once and keeps B18 pending.
+    assert worker.reconcile_open_attempts(min_age_seconds=0) == 1
+    assert notices == ["A17"]
+
+    # 2) Delayed & duplicated webhook arrives after fallback already reconciled -> idempotent no-op.
+    for delivery_id in ("late-wh-1", "late-wh-1", "late-wh-2"):
+        raw, headers = _sign_webhook(
+            secret=cfg.webhook_secret,
+            delivery_id=delivery_id,
+            payload={
+                "type": "codi.qr.payment_received",
+                "codiQrId": "qr-a17-live",
+                "transactionId": "tx-a17-paid",
+                "bankAccountId": "cuenta-ficticia-A",
+                "amount": "0.01",
+            },
+        )
+        worker.ingest_webhook(raw_body=raw, headers=headers)
+    worker.process_pending_inbox(batch_size=10)
+
+    stats = worker.snapshot_stats()
+    assert stats.distinct_receipts == 1
+    assert stats.applications == 1
+    assert stats.release_effects == 1
+    assert stats.in_review == []
+    assert notices == ["A17"]
+
+    # 3) Fresh service instance (simulated process restart): owner sees A17 ready, B18 pending;
+    #    kitchen sees ONLY A17 with closed projection (zero alias, zero amounts, zero B18).
+    fresh_orders = OrderService(dsn, IdentityService(dsn))
+    assert fresh_orders.get_order(actor=owner, order_id="A17")["ready_to_prepare"] is True
+    assert fresh_orders.get_order(actor=owner, order_id="B18")["ready_to_prepare"] is False
+    kitchen_rows = fresh_orders.list_orders(actor=kitchen)
+    assert len(kitchen_rows) == 1
+    assert set(kitchen_rows[0].keys()) == {
+        "order_id",
+        "reference",
+        "product",
+        "ready_to_prepare",
+        "deposit_status",
+        "preparation_status",
+        "updated_at",
+    }
+    assert "customer_alias" not in kitchen_rows[0]
+    assert "total_cents" not in kitchen_rows[0]
+    assert "deposit_cents" not in kitchen_rows[0]
+    assert kitchen_rows[0]["reference"] == "A17"
+    assert kitchen_rows[0]["ready_to_prepare"] is True

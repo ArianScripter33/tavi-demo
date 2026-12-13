@@ -28,7 +28,11 @@ _ALIAS_RE = re.compile(
 _FUTURE_RE = re.compile(r"\b(?:pizza|rappi|uber\s*eats|didi\s*food|hamburguesa|tacos)\b")
 _KITCHEN_RE = re.compile(r"\b(?:cocina|horno|turno|relevo)\b")
 _REVIEW_RE = re.compile(r"\b(?:revisi[oó]n|excepci[oó]n|excepciones|duplicad[oa]s?|ambigu[oa])\b")
-_STATUS_RE = re.compile(r"\b(?:estado|ya\s+me\s+pagaron|ya\s+pag[oó]|status|consultar)\b")
+_STATUS_RE = re.compile(
+    r"\b(?:estado|ya\s+me\s+pagaron|ya\s+pag(?:[oó]|u[eé])|comprobar\s+estado|"
+    r"verificar\s+(?:el\s+)?(?:pago|estado)|status|consultar)\b"
+)
+_CLAIM_PAID_RE = re.compile(r"\b(?:ya\s+me\s+pagaron|ya\s+pag(?:[oó]|u[eé]))\b")
 _BALANCE_RE = re.compile(r"\b(?:saldo|resto|contra\s*entrega|liquidar|segundo\s*cobro)\b")
 _PREPARE_RE = re.compile(
     r"\b(?:preparar\s+cobro|cobro\s+codi|c[oó]bra(?:r|le)?|solicitud|genera(?:r)?\s+qr)\b"
@@ -721,16 +725,27 @@ class DeterministicChatAgent:
                 except NotFoundError:
                     fresh = matched
                 fmt = format_chat_order(fresh)
+                is_claimed_paid = bool(_CLAIM_PAID_RE.search(lower))
                 actions: list[dict[str, Any]] = []
                 if not bool(fresh["ready_to_prepare"]):
-                    actions.append(
-                        {
-                            "label": f"Preparar cobro CoDi ({fresh['reference']})",
-                            "action": f"prepare:{fresh['reference']}",
-                            "message": f"Preparar cobro CoDi para {fresh['reference']}",
-                            "primary": True,
-                        }
-                    )
+                    if is_claimed_paid:
+                        actions.append(
+                            {
+                                "label": f"Comprobar estado ({fresh['reference']})",
+                                "action": f"status:{fresh['reference']}",
+                                "message": f"Comprobar estado de {fresh['reference']}",
+                                "primary": True,
+                            }
+                        )
+                    else:
+                        actions.append(
+                            {
+                                "label": f"Preparar cobro CoDi ({fresh['reference']})",
+                                "action": f"prepare:{fresh['reference']}",
+                                "message": f"Preparar cobro CoDi para {fresh['reference']}",
+                                "primary": True,
+                            }
+                        )
                 elif int(fresh["remaining_order_balance_cents"]) > 0:
                     actions.append(
                         {
@@ -740,14 +755,24 @@ class DeterministicChatAgent:
                             "primary": True,
                         }
                     )
-                return {
-                    "mcp_trace": f"MCP · get_payment_status → {fresh['reference']}",
-                    "text": (
+                if is_claimed_paid and not bool(fresh["ready_to_prepare"]):
+                    status_text = (
+                        f"Pedido {fresh['reference']} ({fresh['product']}): {fmt['status_label']}. "
+                        "Aún no llega la confirmación verificada de Pey/CoDi (aviso firmado y "
+                        "cotejo de transacción). No se ha emitido un segundo cobro ni se ha "
+                        "liberado cocina por este mensaje; vuelve a comprobar estado en unos "
+                        "segundos."
+                    )
+                else:
+                    status_text = (
                         f"Pedido {fresh['reference']} ({fresh['product']}): {fmt['status_label']}. "
                         f"Anticipo {fmt['deposit_mxn']} · Saldo restante {fmt['remaining_mxn']}. "
                         "Este mismo estado verificado es accesible desde otro cliente autorizado "
                         "sin volver a vincular el banco."
-                    ),
+                    )
+                return {
+                    "mcp_trace": f"MCP · get_payment_status → {fresh['reference']}",
+                    "text": status_text,
                     "orders": [fmt],
                     "kitchen_orders": kitchen,
                     "actions": actions,

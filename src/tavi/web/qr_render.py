@@ -18,6 +18,6 @@ def render_qr_data_uri(qr_payload: str) -> str:
     except segno.DataOverflowError as exc:
         raise ValidationError("QR payload exceeds maximum QR capacity") from exc
     buf = io.BytesIO()
-    qr.save(buf, kind="svg", scale=6, border=2, xmldecl=False)
+    qr.save(buf, kind="svg", scale=6, border=4, xmldecl=False)
     encoded = base64.b64encode(buf.getvalue()).decode("ascii")
     return f"data:image/svg+xml;base64,{encoded}"

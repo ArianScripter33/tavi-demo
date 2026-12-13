@@ -383,6 +383,58 @@ class ReconciliationWorker:
         self._notify_payment_applied(notice)
         return 1 if notice is not None else 0
 
+    def reconcile_open_attempts(
+        self,
+        *,
+        min_age_seconds: int = 8,
+        max_age_hours: int = 24,
+        limit: int = 10,
+    ) -> int:
+        """Active safety-net polling for recent issued QR/Push attempts if a webhook is delayed."""
+        with open_connection(self._dsn) as conn:
+            rows = conn.execute(
+                """
+                SELECT ia.provider_qr_id, ia.provider_qr_string
+                FROM issuance_attempts AS ia
+                JOIN payment_requests AS pr ON pr.id = ia.payment_request_id
+                WHERE ia.status = 'issued'
+                  AND ia.provider_qr_id IS NOT NULL
+                  AND pr.state IN ('requested', 'awaiting_payment')
+                  AND ia.created_at <= NOW() - (%s * INTERVAL '1 second')
+                  AND ia.created_at >= NOW() - (%s * INTERVAL '1 hour')
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM payment_applications AS pa
+                      WHERE pa.shop_id = ia.shop_id
+                        AND pa.payment_request_id = ia.payment_request_id
+                  )
+                ORDER BY ia.created_at DESC
+                LIMIT %s
+                """,
+                (max(0, min_age_seconds), max(1, max_age_hours), max(1, limit)),
+            ).fetchall()
+
+        reconciled = 0
+        for row in rows:
+            provider_id = str(row["provider_qr_id"] or "").strip()
+            if not provider_id:
+                continue
+            is_push = str(row["provider_qr_string"] or "").startswith("CODI_PUSH_SENT:")
+            try:
+                if is_push:
+                    reconciled += self.poll_push_for_missing_event(
+                        provider_transaction_id=provider_id
+                    )
+                else:
+                    reconciled += self.poll_qr_for_missing_events(provider_qr_id=provider_id)
+            except (TransientProviderError, ValidationError) as exc:
+                _LOGGER.warning(
+                    "Active fallback poll skipped kind=%s error=%s",
+                    "push" if is_push else "qr",
+                    type(exc).__name__,
+                )
+        return reconciled
+
     @staticmethod
     def _webhook_matches_transaction(
         *,

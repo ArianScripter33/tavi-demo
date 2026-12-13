@@ -120,7 +120,7 @@ MCP o la vista de cocina accedan a credenciales de Pey o al estado financiero.
    uv run pytest -q
    ```
    El arnés levanta un clúster temporal de PostgreSQL 17 en loopback, bloquea cualquier conexión
-   saliente no-loopback (`tests/conftest.py`) y ejecuta `153` pruebas de contrato, concurrencia,
+   saliente no-loopback (`tests/conftest.py`) y ejecuta `155` pruebas de contrato, concurrencia,
    emisión QR/Push, conciliación (anticipo y saldo), Early Beta multi-tenant, journeys E2E,
    recuperación, propiedades Hypothesis y seguridad negativa.
    La prueba de arranque e integración se puede repetir con
@@ -159,7 +159,7 @@ MCP o la vista de cocina accedan a credenciales de Pey o al estado financiero.
 - Todo el núcleo de dominio, migraciones PostgreSQL (`db/001`–`db/010`), servicios de identidad,
   pedidos concurrentes, adaptador de Pey (QR + Push + onboarding), trabajador de conciliación, rutas
   web/REST, servidor MCP privado, empaquetador público, especificación formal
-  `specs/formal/pedidos/OrderEdits.tla` y suite de pruebas (`tests/`, `153` pruebas) fueron escritos
+  `specs/formal/pedidos/OrderEdits.tla` y suite de pruebas (`tests/`, `155` pruebas) fueron escritos
   originalmente por el equipo para este proyecto.
 
 ### Dependencias de código abierto y herramientas de terceros

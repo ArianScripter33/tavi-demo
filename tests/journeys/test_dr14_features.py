@@ -2227,3 +2227,36 @@ def test_self_serve_whatsapp_early_beta_isolation_privacy_and_sandbox_guard(dsn:
             data={"csrf_token": owner_csrf},
         )
         assert r_forbidden.status_code == 403
+
+
+def test_ya_pague_never_creates_second_request_and_offers_status_check(dsn: str) -> None:
+    """Reproduces Astra FRICCIONES_DEMO_13 #4: 'ya pagué' checks status, never re-issues."""
+    from tavi.chat.openrouter import TAVI_CHAT_SYSTEM_PROMPT
+    from tavi.web.qr_render import render_qr_data_uri
+
+    ensure_synthetic_demo_seeded(dsn)
+    identity = IdentityService(dsn)
+    orders = OrderService(dsn, identity)
+    _, owner_tok, _ = identity.create_web_session(shop_id="obrador-A", person_id="duena-ficticia")
+    owner_actor, _ = identity.authenticate_web_session(owner_tok)
+    det = DeterministicChatAgent(orders)
+
+    turn = det.handle_turn(actor=owner_actor, message="Ya pagué A17, ya quedó?")
+    assert "approval_card" not in turn
+    assert "Aún no llega la confirmación verificada de Pey/CoDi" in turn["text"]
+    assert "No se ha emitido un segundo cobro" in turn["text"]
+    assert turn["actions"]
+    assert turn["actions"][0]["action"] == "status:A17"
+    assert "Comprobar estado" in turn["actions"][0]["label"]
+    # Zero payment_requests created and order still unpaid.
+    assert orders.get_order(actor=owner_actor, order_id="A17")["ready_to_prepare"] is False
+    with open_connection(dsn) as conn:
+        req_count = conn.execute("SELECT COUNT(*) AS c FROM payment_requests").fetchone()
+    assert req_count is not None
+    assert int(req_count["c"]) == 0
+
+    # Prompt invariant for LLM agent + ISO 4-module quiet zone QR SVG.
+    assert "ya pagué" in TAVI_CHAT_SYSTEM_PROMPT
+    assert "JAMÁS llames a create_payment_request" in TAVI_CHAT_SYSTEM_PROMPT
+    svg_uri = render_qr_data_uri("CODI_ISO_QUIET_ZONE_CHECK")
+    assert svg_uri.startswith("data:image/svg+xml;base64,")
