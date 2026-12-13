@@ -24,6 +24,7 @@ from tavi.domain.models import (
     ActorContext,
     ApprovalRecord,
     OrderRecord,
+    PaymentAppliedNotice,
     PaymentRequestRecord,
     RequestPurpose,
     Role,
@@ -905,6 +906,105 @@ class OrderService:
             if row is None:
                 raise NotFoundError("Approval not found")
             return str(row["status"])
+
+    def simulate_sandbox_payment(
+        self,
+        *,
+        actor: ActorContext,
+        payment_request_id: str,
+    ) -> PaymentAppliedNotice:
+        """Simulate a verified CoDi payment ONLY for synthetic beta-*/obrador-A demo shops."""
+        if actor.web_session_id is None:
+            raise ForbiddenError("Sandbox simulation requires an authenticated web session")
+        if "requests:approve" not in actor.scopes:
+            raise ForbiddenError("Missing requests:approve scope")
+        if not (actor.shop_id.startswith("beta-") or actor.shop_id == "obrador-A"):
+            raise ForbiddenError(
+                "Sandbox payment simulation is restricted to synthetic Early Beta/demo shops"
+            )
+
+        with transaction(self._dsn) as conn:
+            verified_role = self._identity.lock_and_verify_actor(conn, actor)
+            if verified_role != "owner":
+                raise ForbiddenError("Only active owners can simulate sandbox demo payments")
+
+            req_lookup = conn.execute(
+                "SELECT order_id FROM payment_requests WHERE id = %s AND shop_id = %s",
+                (payment_request_id, actor.shop_id),
+            ).fetchone()
+            if req_lookup is None:
+                raise NotFoundError("Payment request not found")
+
+            order_row = conn.execute(
+                "SELECT * FROM orders WHERE id = %s AND shop_id = %s FOR UPDATE",
+                (req_lookup["order_id"], actor.shop_id),
+            ).fetchone()
+            if order_row is None:
+                raise NotFoundError("Order not found for payment request")
+
+            req_row = conn.execute(
+                "SELECT * FROM payment_requests WHERE id = %s AND shop_id = %s FOR UPDATE",
+                (payment_request_id, actor.shop_id),
+            ).fetchone()
+            if req_row is None:
+                raise NotFoundError("Payment request not found")
+
+            if str(req_row["state"]) in {"fulfilled", "cancelled", "expired"}:
+                raise ConflictError(f"Payment request already in state {req_row['state']!r}")
+
+            amount_cents = int(req_row["amount_cents"])
+            total_cents = int(order_row["total_cents"])
+            new_applied = min(total_cents, int(order_row["deposit_applied_cents"]) + amount_cents)
+
+            conn.execute(
+                """
+                UPDATE orders
+                SET deposit_applied_cents = %s,
+                    ready_to_prepare = TRUE,
+                    updated_at = NOW()
+                WHERE id = %s AND shop_id = %s
+                """,
+                (new_applied, order_row["id"], actor.shop_id),
+            )
+            conn.execute(
+                """
+                UPDATE payment_requests
+                SET state = 'fulfilled', updated_at = NOW()
+                WHERE id = %s AND shop_id = %s
+                """,
+                (payment_request_id, actor.shop_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO audit_log (
+                    shop_id, actor_person_id, action, resource_type, resource_id, details_json
+                )
+                VALUES (%s, %s, 'sandbox_beta_payment_simulated', 'order', %s, %s)
+                """,
+                (
+                    actor.shop_id,
+                    actor.person_id,
+                    order_row["id"],
+                    Jsonb(
+                        {
+                            "payment_request_id": payment_request_id,
+                            "amount_cents": amount_cents,
+                        }
+                    ),
+                ),
+            )
+            return PaymentAppliedNotice(
+                shop_id=actor.shop_id,
+                order_id=str(order_row["id"]),
+                reference=str(order_row["reference"]),
+                customer_alias=str(order_row["customer_alias"]),
+                product=str(order_row["product"]),
+                amount_cents=amount_cents,
+                total_cents=total_cents,
+                deposit_applied_cents=new_applied,
+                transaction_id=f"tx_beta_{payment_request_id}",
+                ready_to_prepare=True,
+            )
 
     @staticmethod
     def _serialize_payment_request(req: PaymentRequestRecord) -> dict[str, Any]:

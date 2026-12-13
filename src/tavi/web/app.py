@@ -10,6 +10,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 
 from tavi.domain.errors import TaviError, ValidationError
+from tavi.domain.models import PaymentAppliedNotice
 from tavi.domain.ports import ChatAgentPort
 from tavi.identity.service import IdentityService
 from tavi.mcp.server import TaviMcpServer
@@ -38,8 +39,14 @@ def create_app(
     chat_agent: ChatAgentPort | None = None,
     enable_demo_login: bool = False,
     enable_pilot_login: bool = False,
+    enable_beta_sandbox_approval: bool = False,
+    on_beta_payment_simulated: Callable[[PaymentAppliedNotice], bool] | None = None,
     mount_mcp: bool = True,
 ) -> FastAPI:
+    if enable_beta_sandbox_approval and issuance is not None:
+        raise ValidationError(
+            "Beta sandbox approval cannot be enabled when live Pey issuance is configured"
+        )
     pilot_origin: str | None = None
     if enable_pilot_login:
         if enable_demo_login:
@@ -105,7 +112,16 @@ def create_app(
         if is_https:
             response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
         if not request.url.path.startswith(
-            ("/ejemplo", "/demo", "/simulador", "/ficha", "/evidencia", "/.well-known", "/static")
+            (
+                "/ejemplo",
+                "/demo",
+                "/simulador",
+                "/ficha",
+                "/evidencia",
+                "/privacidad",
+                "/.well-known",
+                "/static",
+            )
         ):
             response.headers["Cache-Control"] = "no-store"
         return response
@@ -138,6 +154,8 @@ def create_app(
             ),
             enable_demo_login=enable_demo_login,
             pilot_origin=pilot_origin,
+            enable_beta_sandbox_approval=enable_beta_sandbox_approval,
+            on_beta_payment_simulated=on_beta_payment_simulated,
             secure_cookies=is_https,
         )
     )

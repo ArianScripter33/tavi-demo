@@ -18,6 +18,8 @@ services:
         value: "true"
       - key: TAVI_AUTO_SEED_DEMO
         value: "true"
+      - key: TAVI_ENABLE_WHATSAPP_SELF_SERVE_BETA
+        value: "true"
       - key: TAVI_WHATSAPP_WA_ME_URL
         value: "https://wa.me/15556470930"
       - key: TAVI_DATABASE_URL

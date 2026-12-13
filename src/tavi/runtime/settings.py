@@ -22,6 +22,7 @@ class RuntimeSettings:
     enable_demo_login: bool = False
     auto_seed_demo: bool = False
     enable_pilot_login: bool = False
+    enable_whatsapp_self_serve_beta: bool = False
     pey_environment: str = "sandbox"
     pey_base_url: str = "https://api.pey.mx"
     pey_integration_id: str = "pey-primary"
@@ -119,6 +120,10 @@ class RuntimeSettings:
             enable_demo_login=enable_demo,
             auto_seed_demo=auto_seed_demo,
             enable_pilot_login=source.get("TAVI_ENABLE_PILOT_LOGIN", "").strip().lower()
+            in {"1", "true", "yes"},
+            enable_whatsapp_self_serve_beta=source.get("TAVI_ENABLE_WHATSAPP_SELF_SERVE_BETA", "")
+            .strip()
+            .lower()
             in {"1", "true", "yes"},
             pey_environment=source.get("TAVI_PEY_ENV", "sandbox").strip() or "sandbox",
             pey_base_url=source.get("TAVI_PEY_BASE_URL", "https://api.pey.mx").strip(),

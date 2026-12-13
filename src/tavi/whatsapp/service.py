@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
+import secrets
 import struct
 import time
 import uuid
 import zlib
+from collections.abc import Callable
 from typing import Any, Literal, cast
+from urllib.parse import quote
 
 import segno
 from psycopg.errors import UniqueViolation
@@ -193,6 +197,8 @@ class WhatsAppChannelService:
         client: WhatsAppCloudClient,
         public_base_url: str = "http://127.0.0.1:8000",
         chat_agent: ChatAgentPort | None = None,
+        enable_self_serve_beta: bool = False,
+        issue_beta_handoff: Callable[[str, str], str] | None = None,
     ) -> None:
         self._dsn = dsn
         self._config = config
@@ -200,11 +206,132 @@ class WhatsAppChannelService:
         self._client = client
         self._public_base_url = public_base_url.rstrip("/")
         self._chat_agent = chat_agent
+        self._enable_self_serve_beta = enable_self_serve_beta
+        self._issue_beta_handoff = issue_beta_handoff
         # In-memory 24h customer-service-window reply targets (zero raw phones in PostgreSQL).
         self._recent_owner_wa_ids: dict[str, tuple[str, float]] = {}
         self._recent_helper_wa_ids: dict[tuple[str, str], tuple[str, float]] = {}
         self._notify_ttl_seconds = 24 * 3600.0
         self._max_cached_targets = 2048
+
+    def _build_owner_web_url(self, actor: ActorContext, path: str) -> str:
+        """Build a 1-tap isolated handoff link for self-serve beta-* shops or a direct URL."""
+        if actor.shop_id.startswith("beta-") and self._issue_beta_handoff is not None:
+            try:
+                code = self._issue_beta_handoff(actor.shop_id, actor.person_id)
+                return (
+                    f"{self._public_base_url}/beta/enter?"
+                    f"code={quote(code, safe='')}&next={quote(path, safe='')}"
+                )
+            except Exception:
+                _LOGGER.warning("Failed issuing beta web handoff link", exc_info=True)
+        return f"{self._public_base_url}{path}"
+
+    def _provision_self_serve_beta_shop(self, wa_id: str) -> ActorContext | None:
+        """Auto-provision an isolated synthetic Early Beta shop for a new WhatsApp user."""
+        wa_hash = hash_wa_id(wa_id)
+        tag = wa_hash[:10]
+        shop_id = f"beta-{tag}"
+        owner_id = f"beta-owner-{tag}"
+        helper_id = f"beta-helper-{tag}"
+        grant_id = f"clg_beta_{tag}"
+        link_id = f"wal_beta_{tag}"
+        ord_a17 = f"ord_beta_{tag}_a17"
+        ord_b18 = f"ord_beta_{tag}_b18"
+        random_token_hash = hashlib.sha256(secrets.token_bytes(32)).hexdigest()
+
+        with transaction(self._dsn) as conn:
+            conn.execute(
+                """
+                INSERT INTO shops (
+                    id, name, active_bank_account_id, bank_account_active, masked_destination
+                )
+                VALUES (%s, %s, %s, TRUE, 'CLABE ****5713 · Demo Beta')
+                ON CONFLICT (id) DO NOTHING
+                """,
+                (shop_id, "Tu Negocio · Early Beta", f"beta-sandbox-{tag}"),
+            )
+            conn.execute(
+                """
+                INSERT INTO persons (id, external_issuer, external_sub, display_name)
+                VALUES (%s, 'https://beta.tavi.local', %s, 'Dueña Beta'),
+                       (%s, 'https://beta.tavi.local', %s, 'Ayudante Beta')
+                ON CONFLICT (id) DO NOTHING
+                """,
+                (owner_id, f"wa-owner-{tag}", helper_id, f"wa-helper-{tag}"),
+            )
+            conn.execute(
+                """
+                INSERT INTO memberships (id, shop_id, person_id, role, status)
+                VALUES (%s, %s, %s, 'owner', 'active'),
+                       (%s, %s, %s, 'kitchen', 'active')
+                ON CONFLICT (shop_id, person_id) DO NOTHING
+                """,
+                (
+                    f"mem_beta_o_{tag}",
+                    shop_id,
+                    owner_id,
+                    f"mem_beta_k_{tag}",
+                    shop_id,
+                    helper_id,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO client_grants (
+                    id, shop_id, person_id, client_name, token_hash, scopes, status, expires_at
+                )
+                VALUES (
+                    %s, %s, %s, 'whatsapp-early-beta', %s,
+                    ARRAY['orders:read', 'orders:write', 'requests:prepare', 'members:manage'],
+                    'active', NOW() + INTERVAL '30 days'
+                )
+                ON CONFLICT (id) DO NOTHING
+                """,
+                (grant_id, shop_id, owner_id, random_token_hash),
+            )
+            conn.execute(
+                """
+                INSERT INTO whatsapp_channel_links (
+                    id, shop_id, person_id, wa_id_hash, client_grant_id, status
+                )
+                VALUES (%s, %s, %s, %s, %s, 'active')
+                ON CONFLICT (wa_id_hash) DO NOTHING
+                """,
+                (link_id, shop_id, owner_id, wa_hash, grant_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO orders (
+                    id, shop_id, reference, customer_alias, product,
+                    total_cents, deposit_cents, deposit_applied_cents,
+                    ready_to_prepare, revision
+                )
+                VALUES
+                    (%s, %s, 'A17', 'Ana', 'Pastel de chocolate', 70000, 35000, 0, FALSE, 1),
+                    (%s, %s, 'B18', 'Luis', 'Pastel de vainilla', 70000, 35000, 0, FALSE, 1)
+                ON CONFLICT (shop_id, reference) DO NOTHING
+                """,
+                (ord_a17, shop_id, ord_b18, shop_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO order_assignments (shop_id, order_id, person_id)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (shop_id, order_id, person_id) DO NOTHING
+                """,
+                (shop_id, ord_a17, helper_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO audit_log (
+                    shop_id, actor_person_id, action, resource_type, resource_id, details_json
+                )
+                VALUES (%s, %s, 'beta_shop_self_provisioned', 'shop', %s, '{}'::jsonb)
+                """,
+                (shop_id, owner_id, shop_id),
+            )
+        return self._resolve_linked_actor(wa_id)
 
     def _prune_notify_cache(self, now: float) -> None:
         cutoff = now - self._notify_ttl_seconds
@@ -833,6 +960,20 @@ class WhatsAppChannelService:
     def _dispatch_message(self, msg: InboundWhatsAppMessage) -> None:
         actor = self._resolve_linked_actor(msg.from_wa_id)
         if actor is None:
+            if self._enable_self_serve_beta:
+                actor = self._provision_self_serve_beta_shop(msg.from_wa_id)
+                if actor is not None:
+                    self._client.send_text(
+                        to_wa_id=msg.from_wa_id,
+                        body=(
+                            "¡Bienvenido al Early Beta de TAVI! Creamos tu comercio aislado de "
+                            "pruebas en PostgreSQL con 2 pedidos ejemplo (A17 y B18, sin dinero "
+                            "real) para que pruebes pedidos, memoria de liquidez, cobro CoDi y "
+                            "conexión MCP desde aquí."
+                        ),
+                    )
+                    self._handle_linked(msg, actor)
+                    return
             self._handle_unlinked(msg)
             return
         self._handle_linked(msg, actor)
@@ -944,12 +1085,13 @@ class WhatsAppChannelService:
             return
 
         if any(k in lower for k in ("clabe", "activar codi", "dar de alta", "banxico")):
+            onb_url = self._build_owner_web_url(actor, "/onboarding-codi")
             self._client.send_text(
                 to_wa_id=msg.from_wa_id,
                 body=(
                     "Por seguridad nunca envíes tu CLABE de 18 dígitos por chat. Revisa el estado "
                     "o completa tu alta CoDi en nuestra pantalla web segura:\n"
-                    f"{self._public_base_url}/onboarding-codi\n"
+                    f"{onb_url}\n"
                     "Mientras Banxico valida la cuenta (1 a 5 días hábiles), ya puedes gestionar "
                     "pedidos, entregas y clientes aquí."
                 ),
@@ -1046,7 +1188,7 @@ class WhatsAppChannelService:
                         f"{o.get('status_label', '')}"
                     )
         if isinstance(card, dict) and isinstance(card.get("approve_url"), str):
-            approve_url = f"{self._public_base_url}{card['approve_url']}"
+            approve_url = self._build_owner_web_url(actor, card["approve_url"])
             lines.append(
                 "\nTAVI nunca autoaprueba cobros desde el chat.\n"
                 f"Confirma en tu teléfono para generar el QR o Push CoDi:\n{approve_url}"
@@ -1183,13 +1325,13 @@ class WhatsAppChannelService:
                 idempotency_key=f"wa_req:{msg.wamid}",
             )
         except AccountInactiveError:
+            onb_url = self._build_owner_web_url(actor, "/onboarding-codi")
             self._client.send_text(
                 to_wa_id=msg.from_wa_id,
                 body=(
                     "Tu cuenta CoDi aún está en validación ante Banxico (1 a 5 días hábiles), "
                     "pero ya puedes seguir registrando pedidos, entregas y clientes hoy.\n"
-                    "Revisa o completa tu alta segura aquí: "
-                    f"{self._public_base_url}/onboarding-codi"
+                    f"Revisa o completa tu alta segura aquí: {onb_url}"
                 ),
             )
             return
@@ -1200,7 +1342,7 @@ class WhatsAppChannelService:
             )
             return
 
-        approve_url = f"{self._public_base_url}/approve/{req['request_id']}"
+        approve_url = self._build_owner_web_url(actor, f"/approve/{req['request_id']}")
         amount_mxn = cents_to_mxn_decimal(int(req["amount_cents"]))
         reply_body = (
             f"Solicitud preparada para {matched['reference']} por MXN {amount_mxn}.\n"

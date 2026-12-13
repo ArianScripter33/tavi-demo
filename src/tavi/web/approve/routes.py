@@ -19,7 +19,7 @@ from tavi.domain.errors import (
     UncertainIssuanceError,
     ValidationError,
 )
-from tavi.domain.models import IssuanceCompletedNotice
+from tavi.domain.models import IssuanceCompletedNotice, PaymentAppliedNotice
 from tavi.domain.money import cents_to_mxn_decimal
 from tavi.domain.ports import IssuancePort
 from tavi.identity.service import IdentityService
@@ -87,6 +87,8 @@ def build_approve_router(
     on_issuance_completed: Callable[[IssuanceCompletedNotice], bool] | None = None,
     enable_demo_login: bool = False,
     pilot_origin: str | None = None,
+    enable_beta_sandbox_approval: bool = False,
+    on_beta_payment_simulated: Callable[[PaymentAppliedNotice], bool] | None = None,
     secure_cookies: bool = False,
 ) -> APIRouter:
     router = APIRouter()
@@ -433,7 +435,7 @@ def build_approve_router(
         delivery_mode: str = Form(default="qr"),
         payer_phone: str = Form(default=""),
     ) -> HTMLResponse | RedirectResponse:
-        actor, _ = authenticate_bearer_or_web(
+        actor, session_csrf = authenticate_bearer_or_web(
             request,
             identity,
             require_web_session=True,
@@ -648,6 +650,91 @@ def build_approve_router(
 
         approval = orders.approve_payment_request(actor=actor, payment_request_id=request_id)
         amount_mxn = cents_to_mxn_decimal(approval.amount_cents)
+        if enable_beta_sandbox_approval:
+            summary = orders.get_payment_request_summary(actor=actor, request_id=request_id)
+            beta_qr_id = f"beta_{request_id}"
+            beta_qr_payload = (
+                f"CODI_PUSH_SENT:{beta_qr_id}" if use_push else f"CODI_BETA_SINTETICO:{request_id}"
+            )
+            sent_to_wa = False
+            if on_issuance_completed is not None:
+                try:
+                    req_purpose_raw = str(summary.get("purpose") or "deposit")
+                    sent_to_wa = bool(
+                        on_issuance_completed(
+                            IssuanceCompletedNotice(
+                                shop_id=actor.shop_id,
+                                order_id=str(summary["order_id"]),
+                                reference=str(summary["reference"]),
+                                customer_alias=str(summary.get("customer_alias") or ""),
+                                product=str(summary["product"]),
+                                amount_cents=approval.amount_cents,
+                                purpose="balance" if req_purpose_raw == "balance" else "deposit",
+                                provider_qr_id=beta_qr_id,
+                                provider_qr_string=beta_qr_payload,
+                            )
+                        )
+                    )
+                except Exception:
+                    _LOGGER.warning("WhatsApp beta issuance delivery failed", exc_info=True)
+            wa_note = (
+                "<p class='tavi-note'><strong>También enviamos este código demo a tu WhatsApp "
+                "de TAVI.</strong></p>"
+                if sent_to_wa
+                else ""
+            )
+            if use_push:
+                sandbox_media = (
+                    "<div class='tavi-qr-box'>"
+                    "<span class='tavi-pill tavi-pill-pending'>"
+                    "Demo Beta · Push CoDi simulado (sin dinero real)</span>"
+                    "<p class='tavi-m0'>En producción este botón dispara el aviso Push CoDi "
+                    "real vía Pey/Banxico sin guardar el teléfono.</p>"
+                    f"{wa_note}"
+                    "</div>"
+                )
+            else:
+                qr_uri = render_qr_data_uri(beta_qr_payload)
+                sandbox_media = (
+                    "<div class='tavi-qr-box'>"
+                    f"<img src='{qr_uri}' alt='QR CoDi Demo Beta' width='240' height='240'/>"
+                    "<span class='tavi-pill tavi-pill-pending'>"
+                    "Demo Beta · QR sintético (sin dinero real)</span>"
+                    "<p class='tavi-m0'>Puedes probar el flujo completo simulando el abono "
+                    "verificado aquí debajo y ver cómo avisa a tu WhatsApp y Vista Cocina.</p>"
+                    f"{wa_note}"
+                    "</div>"
+                )
+            csrf_escaped = html.escape(session_csrf or csrf_token, quote=True)
+            content = (
+                "<section class='tavi-card tavi-stack'>"
+                "<h1 class='tavi-title'>Aprobación registrada (Early Beta)</h1>"
+                "<dl class='tavi-kv'>"
+                "<dt>Pedido</dt>"
+                f"<dd><strong>{html.escape(str(summary['reference']))}</strong> · "
+                f"{html.escape(str(summary['product']))}</dd>"
+                "<dt>Importe</dt>"
+                f"<dd class='tavi-amount'><strong>MXN {amount_mxn}</strong></dd>"
+                "</dl>"
+                "</section>"
+                f"{sandbox_media}"
+                f"<form method='post' action='/approve/{escaped_req_id}/simulate-paid'>"
+                f"<input type='hidden' name='csrf_token' value='{csrf_escaped}'/>"
+                "<button class='tavi-btn tavi-btn-primary' type='submit'>"
+                "Simular abono CoDi verificado (Demo Beta)</button>"
+                "</form>"
+                "<div class='tavi-btn-row'>"
+                "<a class='tavi-btn tavi-btn-outline' href='/cocina'>Ver Vista Cocina</a>"
+                "<a class='tavi-btn tavi-btn-outline' href='/panel'>Panel del negocio</a>"
+                "</div>"
+            )
+            body = render_page(
+                title="TAVI · Early Beta aprobado",
+                body_html=content,
+                header_right_html="<a class='tavi-nav-link' href='/chat'>← Volver al chat</a>",
+            )
+            return HTMLResponse(content=body, status_code=200)
+
         content = (
             "<section class='tavi-card tavi-stack'>"
             "<h1 class='tavi-title'>Aprobación registrada</h1>"
@@ -667,6 +754,79 @@ def build_approve_router(
             header_right_html="<a class='tavi-nav-link' href='/panel'>Panel</a>",
         )
         return HTMLResponse(content=body, status_code=200)
+
+    @router.post("/approve/{request_id}/simulate-paid", response_class=HTMLResponse)
+    def simulate_beta_payment_screen(
+        request: Request,
+        request_id: str,
+        csrf_token: str = Form(default=""),
+    ) -> HTMLResponse:
+        if issuance is not None or not enable_beta_sandbox_approval:
+            raise ForbiddenError(
+                "Sandbox payment simulation is disabled when live Pey issuance is active"
+            )
+        actor, _ = authenticate_bearer_or_web(
+            request,
+            identity,
+            require_web_session=True,
+            require_csrf=True,
+            form_csrf_token=csrf_token,
+        )
+        notice = orders.simulate_sandbox_payment(actor=actor, payment_request_id=request_id)
+        notified_wa = False
+        if on_beta_payment_simulated is not None:
+            try:
+                notified_wa = bool(on_beta_payment_simulated(notice))
+            except Exception:
+                _LOGGER.warning("WhatsApp beta payment alert failed", exc_info=True)
+        paid_mxn = cents_to_mxn_decimal(notice.amount_cents)
+        wa_badge = (
+            "<p class='tavi-note'><strong>También enviamos la confirmación automática a tu "
+            "WhatsApp de TAVI.</strong></p>"
+            if notified_wa
+            else ""
+        )
+        content = (
+            "<section class='tavi-card tavi-stack'>"
+            "<span class='tavi-pill tavi-pill-verified'>"
+            "Demo Beta · Abono CoDi verificado · Listo para preparar</span>"
+            f"<h1 class='tavi-title'>Pedido {html.escape(notice.reference)} liberado</h1>"
+            f"<p class='tavi-m0'>Se registró el abono sintético de "
+            f"<strong>MXN {paid_mxn}</strong> para <strong>{html.escape(notice.product)}</strong> "
+            "(sin dinero real). Tu Vista Cocina ya lo muestra en verde.</p>"
+            f"{wa_badge}"
+            "<div class='tavi-btn-row'>"
+            "<a class='tavi-btn tavi-btn-primary' href='/cocina'>Ver Vista Cocina en verde</a>"
+            "<a class='tavi-btn tavi-btn-outline' href='/chat'>Volver al chat web</a>"
+            "<a class='tavi-btn tavi-btn-outline' href='/panel'>Panel del negocio</a>"
+            "</div>"
+            "</section>"
+        )
+        body = render_page(
+            title="TAVI · Abono verificado (Demo Beta)",
+            body_html=content,
+            header_right_html="<a class='tavi-nav-link' href='/panel'>Panel</a>",
+        )
+        return HTMLResponse(content=body, status_code=200)
+
+    @router.get("/beta/enter", response_class=RedirectResponse)
+    def beta_magic_enter(
+        code: str = Query(default=""),
+        next_path: str = Query(default="/chat", alias="next"),
+    ) -> RedirectResponse:
+        if issuance is not None or not enable_beta_sandbox_approval:
+            raise ForbiddenError("Beta handoff is disabled in live Pey environments")
+        raw_session, _shop_id = identity.redeem_beta_handoff_code(code.strip())
+        target = _safe_return_target(next_path.strip(), fallback="/chat")
+        response = RedirectResponse(url=target, status_code=303)
+        response.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=raw_session,
+            httponly=True,
+            samesite="lax",
+            secure=secure_cookies,
+        )
+        return response
 
     @router.get("/login/return", response_class=RedirectResponse)
     def login_return(request: Request, draft_ref: str) -> RedirectResponse:

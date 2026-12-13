@@ -290,6 +290,51 @@ def build_kitchen_and_landing_router(
         )
         return HTMLResponse(content=body, status_code=200)
 
+    @router.get("/privacidad", response_class=HTMLResponse)
+    def privacy_policy_page() -> HTMLResponse:
+        content = (
+            "<section class='tavi-card tavi-stack'>"
+            "<span class='tavi-pill tavi-pill-verified'>Aviso de privacidad y seguridad</span>"
+            "<h1 class='tavi-title'>Política de privacidad · TAVI (Early Beta)</h1>"
+            "<p class='tavi-lead'>TAVI es una capa no custodial de coordinación de pedidos y "
+            "verificación de anticipos CoDi® (vía Pey). Nunca custodiamos dinero, nunca "
+            "pedimos contraseñas bancarias ni OTPs, y aplicamos minimización estricta de datos "
+            "personales.</p>"
+            "<ul class='tavi-list'>"
+            "<li class='tavi-list-item'><strong>Teléfonos de WhatsApp:</strong> los enlaces "
+            "de canal almacenan únicamente un hash criptográfico SHA-256 (sin guardar números "
+            "telefónicos en texto plano en PostgreSQL).</li>"
+            "<li class='tavi-list-item'><strong>CLABE y teléfonos pagadores:</strong> la CLABE "
+            "de 18 dígitos solo se valida en memoria en la pantalla protegida "
+            "<code>/onboarding-codi</code> y nunca se persiste en texto plano ni se envía a "
+            "modelos de lenguaje. Los teléfonos pagadores de Push CoDi son efímeros en memoria "
+            "en <code>/approve/{id}</code>.</li>"
+            "<li class='tavi-list-item'><strong>Memoria conversacional acotada:</strong> los "
+            "turnos de WhatsApp se redactan de datos sensibles antes de guardarse, operan en "
+            "ventana deslizante de 12 horas por comercio y pueden borrarse al instante "
+            "escribiendo <code>reiniciar chat</code> o revocando el enlace.</li>"
+            "<li class='tavi-list-item'><strong>Control y revocación:</strong> cada agente MCP "
+            "o ayudante cuenta con credenciales independientes y revocables desde "
+            "<code>/panel</code>.</li>"
+            "</ul>"
+            "<p class='tavi-note'>TAVI es un proyecto técnico independiente compatible con "
+            "CoDi® (marca registrada de Banco de México) vía Pey. En el entorno Early Beta "
+            "público las operaciones son sintéticas sin dinero real.</p>"
+            "<div class='tavi-btn-row'>"
+            "<a class='tavi-btn tavi-btn-primary' href='/'>Volver al inicio</a>"
+            "<a class='tavi-btn tavi-btn-outline' href='/ficha'>Ver ficha MCP</a>"
+            "</div>"
+            "</section>"
+        )
+        body = render_page(
+            title="TAVI · Aviso de privacidad",
+            body_html=content,
+            header_right_html="<a class='tavi-nav-pill' href='/'>Inicio</a>",
+            footer_html=render_tagline_html(),
+            og_image_path=og_image_url,
+        )
+        return HTMLResponse(content=body, status_code=200)
+
     @router.get("/", response_class=HTMLResponse)
     def landing_page() -> HTMLResponse:
         whatsapp_link = ""
@@ -513,6 +558,7 @@ def build_kitchen_and_landing_router(
             "<a href='/ficha'>Ficha técnica MCP</a>"
             "<a href='/evidencia'>Evidencia formal (TLA+/TLC)</a>"
             "<a href='/onboarding-codi'>Alta rápida CoDi</a>"
+            "<a href='/privacidad'>Privacidad</a>"
             "</nav>"
         )
         body = render_page(

@@ -26,9 +26,11 @@ def create_runtime_app(settings: RuntimeSettings | None = None) -> FastAPI:
     pey_cfg = cfg.to_pey_config()
     or_cfg = cfg.to_openrouter_config()
     wa_cfg = cfg.to_whatsapp_config()
-    if cfg.enable_demo_login and any((pey_cfg, or_cfg, wa_cfg)):
+    if cfg.enable_demo_login and pey_cfg is not None:
+        raise ValidationError("TAVI_ENABLE_DEMO_LOGIN cannot be enabled with live Pey credentials")
+    if cfg.enable_whatsapp_self_serve_beta and pey_cfg is not None:
         raise ValidationError(
-            "TAVI_ENABLE_DEMO_LOGIN requires an environment without provider credentials"
+            "TAVI_ENABLE_WHATSAPP_SELF_SERVE_BETA cannot be enabled with live Pey credentials"
         )
     if (
         cfg.enable_pilot_login
@@ -59,6 +61,17 @@ def create_runtime_app(settings: RuntimeSettings | None = None) -> FastAPI:
             client=WhatsAppCloudClient(wa_cfg),
             public_base_url=cfg.public_base_url,
             chat_agent=chat_agent,
+            enable_self_serve_beta=cfg.enable_whatsapp_self_serve_beta,
+            issue_beta_handoff=(
+                (
+                    lambda shop_id, person_id: identity.issue_beta_handoff_code(
+                        shop_id=shop_id,
+                        person_id=person_id,
+                    )
+                )
+                if cfg.enable_whatsapp_self_serve_beta
+                else None
+            ),
         )
 
     issuance: IssuanceService | None = None
@@ -74,6 +87,10 @@ def create_runtime_app(settings: RuntimeSettings | None = None) -> FastAPI:
             ),
         )
 
+    enable_beta_sandbox_approval = pey_cfg is None and (
+        cfg.enable_demo_login or cfg.enable_whatsapp_self_serve_beta
+    )
+
     return create_app(
         cfg.database_url,
         issuance=issuance,
@@ -84,6 +101,10 @@ def create_runtime_app(settings: RuntimeSettings | None = None) -> FastAPI:
         chat_agent=chat_agent,
         enable_demo_login=cfg.enable_demo_login,
         enable_pilot_login=cfg.enable_pilot_login,
+        enable_beta_sandbox_approval=enable_beta_sandbox_approval,
+        on_beta_payment_simulated=(
+            whatsapp_service.notify_payment_applied if whatsapp_service is not None else None
+        ),
         mount_mcp=True,
     )
 

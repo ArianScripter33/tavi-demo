@@ -347,6 +347,96 @@ class IdentityService:
             role: Role = membership["role"]
             return raw_session, role
 
+    def issue_beta_handoff_code(
+        self,
+        *,
+        shop_id: str,
+        person_id: str,
+        ttl_minutes: int = 30,
+    ) -> str:
+        """Create a single-use web handoff token strictly scoped to an isolated beta-* shop."""
+        if not shop_id.startswith("beta-"):
+            raise ForbiddenError("Beta handoff codes are restricted to isolated beta-* shops")
+        raw_code = f"tavi_beta_{secrets.token_urlsafe(32)}"
+        session_id = f"web_{uuid.uuid4().hex[:16]}"
+        csrf_token = secrets.token_urlsafe(24)
+        expires_at = _now_utc() + timedelta(minutes=max(5, min(ttl_minutes, 60)))
+        with transaction(self._dsn) as conn:
+            mem = conn.execute(
+                """
+                SELECT role, status FROM memberships
+                WHERE shop_id = %s AND person_id = %s
+                FOR UPDATE
+                """,
+                (shop_id, person_id),
+            ).fetchone()
+            if mem is None or mem["status"] != "active" or mem["role"] != "owner":
+                raise ForbiddenError("Beta handoff requires an active owner membership")
+            conn.execute(
+                """
+                INSERT INTO web_sessions (
+                    id, person_id, shop_id, session_token_hash, csrf_token, status, expires_at
+                )
+                VALUES (%s, %s, %s, %s, %s, 'pending', %s)
+                """,
+                (
+                    session_id,
+                    person_id,
+                    shop_id,
+                    hash_secret(raw_code),
+                    csrf_token,
+                    expires_at,
+                ),
+            )
+        return raw_code
+
+    def redeem_beta_handoff_code(self, raw_code: str) -> tuple[str, str]:
+        """Atomically redeem a single-use beta-* handoff code into an active owner web session."""
+        invalid = "Enlace beta inválido o vencido; solicita uno nuevo desde WhatsApp"
+        if not raw_code.startswith("tavi_beta_") or len(raw_code) != 53:
+            raise UnauthorizedError(invalid)
+        raw_session = f"tavi_web_{secrets.token_urlsafe(32)}"
+        code_hash = hash_secret(raw_code)
+        with transaction(self._dsn) as conn:
+            pending = conn.execute(
+                """
+                SELECT shop_id, person_id FROM web_sessions
+                WHERE session_token_hash = %s
+                  AND status = 'pending'
+                  AND shop_id LIKE 'beta-%%'
+                """,
+                (code_hash,),
+            ).fetchone()
+            if pending is None:
+                raise UnauthorizedError(invalid)
+            membership = conn.execute(
+                """
+                SELECT role FROM memberships
+                WHERE shop_id = %s AND person_id = %s AND status = 'active' AND role = 'owner'
+                FOR UPDATE
+                """,
+                (pending["shop_id"], pending["person_id"]),
+            ).fetchone()
+            if membership is None:
+                raise UnauthorizedError(invalid)
+            redeemed = conn.execute(
+                """
+                UPDATE web_sessions
+                SET session_token_hash = %s,
+                    status = 'active',
+                    expires_at = clock_timestamp() + INTERVAL '8 hours'
+                WHERE session_token_hash = %s
+                  AND status = 'pending'
+                  AND shop_id LIKE 'beta-%%'
+                  AND expires_at > clock_timestamp()
+                RETURNING id
+                """,
+                (hash_secret(raw_session), code_hash),
+            ).fetchone()
+            if redeemed is None:
+                raise UnauthorizedError(invalid)
+            return raw_session, str(pending["shop_id"])
+
     def authenticate_client_token(self, raw_token: str) -> ActorContext:
         if not raw_token:
             raise UnauthorizedError("Missing client token")

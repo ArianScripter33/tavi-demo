@@ -2014,3 +2014,216 @@ def test_formatted_pii_guard_memory_injection_resistance_and_mx521_revoke_wipe(
             (conn.execute("SELECT COUNT(*) AS c FROM whatsapp_chat_turns").fetchone() or {})["c"]
         )
     assert after_cnt == 0
+
+
+def test_self_serve_whatsapp_early_beta_isolation_privacy_and_sandbox_guard(dsn: str) -> None:
+    """Two unknown judges auto-provision isolated beta shops, approve QR to WA, and simulate pay."""
+    import hashlib
+    import hmac
+
+    from tavi.runtime.server import create_runtime_app
+    from tavi.runtime.settings import RuntimeSettings
+
+    # 1. Hard guard: self-serve Early Beta MUST NOT start with live Pey credentials.
+    with pytest.raises(ValidationError, match="TAVI_ENABLE_WHATSAPP_SELF_SERVE_BETA"):
+        create_runtime_app(
+            RuntimeSettings(
+                database_url=dsn,
+                enable_whatsapp_self_serve_beta=True,
+                pey_api_key="sk_live_forbidden",
+                pey_webhook_secret="whsec_" + base64.b64encode(b"x" * 32).decode("ascii"),
+            )
+        )
+
+    # 2. Runtime boots cleanly with demo_login + self_serve_beta + OpenRouter + WA (ZERO Pey).
+    wa_app_val = "synthetic-beta-app-secret"
+    wa_tok_val = "synthetic-beta-access-tok"
+    wa_ver_val = "synthetic-beta-verify-tok"
+    or_key_val = "sk-or-beta-synthetic"
+    runtime_app = create_runtime_app(
+        RuntimeSettings(
+            database_url=dsn,
+            public_base_url="https://tavi-demo.onrender.com",
+            enable_demo_login=True,
+            auto_seed_demo=True,
+            enable_whatsapp_self_serve_beta=True,
+            whatsapp_phone_number_id="1565232383329547",
+            whatsapp_access_token=wa_tok_val,
+            whatsapp_app_secret=wa_app_val,
+            whatsapp_verify_token=wa_ver_val,
+            openrouter_api_key=or_key_val,
+        )
+    )
+    with TestClient(runtime_app) as rt_client:
+        priv = rt_client.get("/privacidad")
+        assert priv.status_code == 200
+        assert "Política de privacidad" in priv.text
+        assert "SHA-256" in priv.text
+        assert "no custodial" in priv.text.lower()
+
+    # 3. Full E2E multi-tenant self-serve Early Beta across 2 isolated judge WhatsApp numbers.
+    identity = IdentityService(dsn)
+    orders = OrderService(dsn, identity)
+    wa_cfg = WhatsAppCloudConfig(
+        phone_number_id="1565232383329547",
+        access_token=wa_tok_val,
+        app_secret=wa_app_val,
+        verify_token=wa_ver_val,
+        base_url="https://graph.synthetic.local",
+    )
+    wa_media_uploads: list[bytes] = []
+    wa_sent: list[dict[str, object]] = []
+
+    def _wa_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/media"):
+            wa_media_uploads.append(request.content)
+            return httpx.Response(200, json={"id": f"media_beta_{len(wa_media_uploads)}"})
+        wa_sent.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"messages": [{"id": f"wamid.beta.{len(wa_sent)}"}]})
+
+    wa_service = WhatsAppChannelService(
+        dsn,
+        config=wa_cfg,
+        orders=orders,
+        client=WhatsAppCloudClient(wa_cfg, transport=httpx.MockTransport(_wa_handler)),
+        public_base_url="https://tavi-demo.onrender.com",
+        chat_agent=DeterministicChatAgent(orders),
+        enable_self_serve_beta=True,
+        issue_beta_handoff=lambda sid, pid: identity.issue_beta_handoff_code(
+            shop_id=sid, person_id=pid
+        ),
+    )
+    beta_app = create_app(
+        dsn,
+        public_base_url="https://tavi-demo.onrender.com",
+        whatsapp_service=wa_service,
+        enable_beta_sandbox_approval=True,
+        on_beta_payment_simulated=wa_service.notify_payment_applied,
+    )
+
+    def _deliver(from_wa: str, wamid: str, text: str) -> None:
+        raw = json.dumps(
+            {
+                "object": "whatsapp_business_account",
+                "entry": [
+                    {
+                        "id": "waba_beta",
+                        "changes": [
+                            {
+                                "field": "messages",
+                                "value": {
+                                    "messaging_product": "whatsapp",
+                                    "metadata": {"phone_number_id": "1565232383329547"},
+                                    "messages": [
+                                        {
+                                            "id": wamid,
+                                            "from": from_wa,
+                                            "timestamp": "1765500000",
+                                            "type": "text",
+                                            "text": {"body": text},
+                                        }
+                                    ],
+                                },
+                            }
+                        ],
+                    }
+                ],
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        sig = "sha256=" + hmac.new(wa_app_val.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+        wa_service.handle_webhook(raw_body=raw, signature_header=sig)
+
+    # Judge 1 & Judge 2 arrive with unknown numbers -> each gets an isolated beta-* shop.
+    _deliver("5215500000011", "wamid.j1.1", "Hola")
+    _deliver("5215500000022", "wamid.j2.1", "Anota un pastel de mango de 900 para Elena")
+
+    actor_j1 = wa_service._resolve_linked_actor("5215500000011")
+    actor_j2 = wa_service._resolve_linked_actor("5215500000022")
+    assert actor_j1 is not None
+    assert actor_j2 is not None
+    assert actor_j1.shop_id.startswith("beta-")
+    assert actor_j2.shop_id.startswith("beta-")
+    assert actor_j1.shop_id != actor_j2.shop_id
+    # Strict cross-tenant isolation: Judge 1 never sees Judge 2's Elena order.
+    j1_orders = orders.list_orders(actor=actor_j1, limit=50, offset=0)
+    j2_orders = orders.list_orders(actor=actor_j2, limit=50, offset=0)
+    assert len(j1_orders) == 2
+    assert any(o["customer_alias"] == "Elena" for o in j2_orders)
+    assert all(o["customer_alias"] != "Elena" for o in j1_orders)
+
+    # Judge 1 prepares payment request for A17 -> gets 1-tap /beta/enter?code=...&next=/approve/...
+    _deliver("5215500000011", "wamid.j1.2", "Prepara el cobro CoDi de Ana")
+    last_body = str(wa_sent[-1]["text"]["body"])  # type: ignore[index]
+    m_url = re.search(r"https://tavi-demo\.onrender\.com(/beta/enter\?[^\s]+)", last_body)
+    assert m_url is not None
+    handoff_path = m_url.group(1)
+
+    with TestClient(beta_app, base_url="https://tavi-demo.onrender.com") as judge_client:
+        r_enter = judge_client.get(handoff_path, follow_redirects=False)
+        assert r_enter.status_code == 303
+        approve_path = r_enter.headers["location"]
+        assert approve_path.startswith("/approve/req_")
+
+        # Replaying the single-use beta handoff code MUST fail (401).
+        assert judge_client.get(handoff_path, follow_redirects=False).status_code == 401
+
+        r_get = judge_client.get(approve_path)
+        assert r_get.status_code == 200
+        csrf_m = re.search(r"name='csrf_token' value='([^']+)'", r_get.text)
+        assert csrf_m is not None
+        csrf_val = csrf_m.group(1)
+
+        # Judge 1 approves synthetic Beta QR -> 8-bit RGB PNG QR lands in WhatsApp + simulate CTA!
+        r_post = judge_client.post(
+            approve_path,
+            data={"csrf_token": csrf_val, "delivery_mode": "qr"},
+        )
+        assert r_post.status_code == 200
+        assert "Demo Beta · QR sintético (sin dinero real)" in r_post.text
+        assert "Simular abono CoDi verificado (Demo Beta)" in r_post.text
+        assert len(wa_media_uploads) == 1
+
+        # Judge 1 clicks simulate-paid -> A17 flips ready_to_prepare=True + WA alert sent!
+        sent_before_sim = len(wa_sent)
+        r_sim = judge_client.post(
+            f"{approve_path}/simulate-paid",
+            data={"csrf_token": csrf_val},
+        )
+        assert r_sim.status_code == 200
+        assert "Pedido A17 liberado" in r_sim.text
+        assert len(wa_sent) == sent_before_sim + 1
+        assert "Abono CoDi verificado por Pey" in str(wa_sent[-1]["text"]["body"])  # type: ignore[index]
+
+    j1_after = {o["reference"]: o for o in orders.list_orders(actor=actor_j1, limit=50, offset=0)}
+    assert j1_after["A17"]["ready_to_prepare"] is True
+    assert j1_after["B18"]["ready_to_prepare"] is False
+
+    # 4. Ironclad safety guard: simulate-paid is 403 Forbidden whenever live Pey issuance is wired.
+    pey_cfg = PeyIntegrationConfig(
+        environment="production",
+        integration_id="pey-guard",
+        base_url="https://api.pey.synthetic",
+        api_key="sk_guard_test",
+        webhook_secret="whsec_" + base64.b64encode(b"guard-secret-32-bytes-0000000000").decode(),
+    )
+    live_issuance = IssuanceService(dsn, identity, PeyQrIssuer(pey_cfg))
+    with pytest.raises(ValidationError, match="Beta sandbox approval"):
+        create_app(dsn, issuance=live_issuance, enable_beta_sandbox_approval=True)
+    live_app = create_app(dsn, issuance=live_issuance, enable_beta_sandbox_approval=False)
+    _, owner_tok, owner_csrf = identity.create_web_session(
+        shop_id=actor_j1.shop_id, person_id=actor_j1.person_id
+    )
+    with TestClient(live_app) as live_client:
+        live_client.cookies.set(SESSION_COOKIE_NAME, owner_tok)
+        req_b = orders.create_payment_request(
+            actor=actor_j1,
+            order_id=str(j1_after["B18"]["order_id"]),
+            order_revision=1,
+            idempotency_key="guard-sim-b18",
+        )
+        r_forbidden = live_client.post(
+            f"/approve/{req_b['request_id']}/simulate-paid",
+            data={"csrf_token": owner_csrf},
+        )
+        assert r_forbidden.status_code == 403
