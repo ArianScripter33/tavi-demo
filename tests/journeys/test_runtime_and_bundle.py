@@ -350,7 +350,9 @@ def test_public_bundle_exports_only_positive_listed_files_with_zero_private_leak
     assert "scripts/eval_chat_openrouter.py" not in exported
     assert "docs/CONTRACT.md" in exported
     assert "docs/ENTREGA_PUBLICA.md" in exported
+    assert "docs/EVALUACION_SIMULA.md" in exported
     assert "docs/INVESTIGACION_Y_DECISIONES.md" in exported
+    assert "docs/FEATURE_MAP.md" not in exported
 
     for path in exported:
         assert not path.startswith("research/")

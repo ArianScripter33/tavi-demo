@@ -15,6 +15,7 @@ db/008_pilot_web_sessions.sql
 db/009_balance_payment_applications.sql
 docs/CONTRACT.md
 docs/ENTREGA_PUBLICA.md
+docs/EVALUACION_SIMULA.md
 docs/INVESTIGACION_Y_DECISIONES.md
 docs/MVP.md
 docs/SEGURIDAD_Y_DATOS.md

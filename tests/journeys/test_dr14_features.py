@@ -857,3 +857,177 @@ def test_simula_baseline_v0_chat_regressions(dsn: str) -> None:
     )
     assert "A17" in h_resp["text"]
     assert "Ana" not in h_resp["text"]
+
+
+def test_simula_post_holdout_microfixes(dsn: str) -> None:
+    """Permanent regressions for post-holdout surgical fixes (kitchen tool projection,
+    auto-reference allocation, colloquial QR calibration, oracle-free denial)."""
+    from tavi.chat.config import OpenRouterConfig
+    from tavi.chat.openrouter import (
+        TAVI_CHAT_SYSTEM_PROMPT,
+        OpenRouterChatAgent,
+        _system_prompt_with_mx_clock,
+    )
+
+    ensure_synthetic_demo_seeded(dsn)
+    identity = IdentityService(dsn)
+    orders = OrderService(dsn, identity)
+    _, owner_tok, _ = identity.create_web_session(shop_id="obrador-A", person_id="duena-ficticia")
+    owner_actor, _ = identity.authenticate_web_session(owner_tok)
+    identity.assign_order_to_person(
+        shop_id="obrador-A", order_id="A17", person_id="ayudante-ficticio"
+    )
+    _, helper_tok, _ = identity.create_web_session(
+        shop_id="obrador-A", person_id="ayudante-ficticio"
+    )
+    helper_actor, _ = identity.authenticate_web_session(helper_tok)
+
+    # 1. Native kitchen projection in OpenRouterChatAgent for list_orders AND get_payment_status
+    #    (zero KeyError, zero fallback, zero customer alias/amounts in tool output or response).
+    tool_messages_seen: list[str] = []
+    step = {"n": 0}
+
+    def _kitchen_tool_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        for msg in body.get("messages", []):
+            if msg.get("role") == "tool":
+                tool_messages_seen.append(str(msg.get("content", "")))
+        step["n"] += 1
+        if step["n"] == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_k_list",
+                                        "type": "function",
+                                        "function": {"name": "list_orders", "arguments": "{}"},
+                                    },
+                                    {
+                                        "id": "call_k_status",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "get_payment_status",
+                                            "arguments": json.dumps({"order_id": "A17"}),
+                                        },
+                                    },
+                                ],
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "A17 (Pastel de chocolate): Esperando anticipo.",
+                        },
+                        "finish_reason": "stop",
+                    }
+                ]
+            },
+        )
+
+    or_kitchen = OpenRouterChatAgent(
+        OpenRouterConfig(api_key="sk-or-synthetic", model="meta/muse-ember-1.1:free"),
+        orders,
+        transport=httpx.MockTransport(_kitchen_tool_handler),
+    )
+    k_resp = or_kitchen.handle_turn(
+        actor=helper_actor,
+        message="¿Qué tengo asignado en cocina?",
+        turn_id="kitchen-native-01",
+    )
+    assert or_kitchen.last_fallback_reason is None
+    assert "A17" in k_resp["text"]
+    assert "orders" not in k_resp
+    assert "actions" not in k_resp
+    assert "approval_card" not in k_resp
+    assert len(tool_messages_seen) == 2
+    for payload_str in tool_messages_seen:
+        assert "total_cents" not in payload_str
+        assert "customer_alias" not in payload_str
+        assert "Ana" not in payload_str
+        assert "A17" in payload_str
+
+    # 2. Optional omitted reference in create_order auto-allocates a free sequential folio.
+    c_step = {"n": 0}
+
+    def _auto_ref_handler(_request: httpx.Request) -> httpx.Response:
+        c_step["n"] += 1
+        if c_step["n"] == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_auto_ref",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "create_order",
+                                            "arguments": json.dumps(
+                                                {
+                                                    "product": "Pastel de zanahoria",
+                                                    "total_mxn": "600.00",
+                                                    "deposit_mxn": "300.00",
+                                                    "customer_alias": "Clara",
+                                                }
+                                            ),
+                                        },
+                                    }
+                                ],
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "Registré el pastel de zanahoria para Clara (MXN 600.00).",
+                        },
+                        "finish_reason": "stop",
+                    }
+                ]
+            },
+        )
+
+    or_owner = OpenRouterChatAgent(
+        OpenRouterConfig(api_key="sk-or-synthetic", model="meta/muse-ember-1.1:free"),
+        orders,
+        transport=httpx.MockTransport(_auto_ref_handler),
+    )
+    c_resp = or_owner.handle_turn(
+        actor=owner_actor,
+        message="Anota un pastel de zanahoria de 600 con 300 de anticipo para Clara",
+        turn_id="owner-autoref-01",
+    )
+    assert or_owner.last_fallback_reason is None
+    assert c_resp["orders"][0]["reference"] == "C19"
+    assert "Clara" in c_resp["text"]
+
+    # 3. Prompt invariants: colloquial QR vs explicit bypass + oracle-free kitchen denial.
+    assert "Genera QR para T43" in TAVI_CHAT_SYSTEM_PROMPT
+    assert "sin repetir, confirmar ni negar el folio consultado" in _system_prompt_with_mx_clock(
+        "kitchen"
+    )
