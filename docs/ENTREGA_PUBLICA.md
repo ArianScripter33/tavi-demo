@@ -40,8 +40,10 @@ export TAVI_PORT="8012"
 export TAVI_ENABLE_DEMO_LOGIN=true
 ```
 
-Usa una base nueva que sólo contenga datos sintéticos. El servidor rechaza el acceso de evaluación
-si también se configura un adaptador de Pey, WhatsApp u OpenRouter.
+Usa una base nueva que sólo contenga datos sintéticos. El servidor rechaza
+`TAVI_ENABLE_DEMO_LOGIN=true` o `TAVI_ENABLE_WHATSAPP_SELF_SERVE_BETA=true` si también se
+configura cualquier credencial real de Pey (`TAVI_PEY_*`); en modo Early Beta sintético sin Pey,
+puede habilitarse opcionalmente WhatsApp Cloud API y OpenRouter con comercios aislados `beta-*`.
 
 ### Paso B · Sembrar demo y arrancar el servidor
 
@@ -51,15 +53,15 @@ uv run tavi-server
 ```
 
 Superficies expuestas (también verificables en vivo con datos sintéticos en `https://tavi-demo.onrender.com`):
-- `GET /healthz` — verificación de salud del servicio.
+- `GET /healthz` y `GET /privacidad` — verificación de salud del servicio y aviso de privacidad público (requerido para Meta Live Mode).
 - `GET /` — portada móvil con comparación de los anticipos de Ana y Luis y toggle cero-JS Vista Dueña / Vista Cocina.
 - `GET /simulador` — recorrido conversacional interactivo con las 6 verticales ganadoras DR-14 (repostería, uñas, técnico AC, fisioterapeuta, florería y estética canina).
 - `GET /demo` y `GET /ejemplo` — recorridos paso a paso en HTML puro (sin JavaScript ni permisos de cobro).
 - `GET /evidencia` — evidencia formal TLA+/TLC (`2,448` estados) y `6/6` contratos `import-linter`.
 - `GET /ficha` y `GET /.well-known/tavi-agent.json` — ficha inequívoca de descubrimiento para Muse, Codex o Claude.
-- `GET /login`, `GET /panel`, `POST /panel/helpers`, `GET /chat`, `GET /cocina`, `GET /onboarding-codi` y `GET/POST /approve/{id}` (QR o Push CoDi con CSRF y teléfono efímero).
+- `GET /login`, `GET /beta/enter`, `GET /panel`, `POST /panel/helpers`, `GET /chat`, `GET /cocina`, `GET /onboarding-codi`, `GET/POST /approve/{id}` (QR PNG o Push CoDi con CSRF y teléfono efímero) y `POST /approve/{id}/simulate-paid` (solo en modo sintético; `403 Forbidden` si existe emisor Pey real).
 - `POST /mcp` — servidor MCP remoto (Streamable HTTP JSON-RPC 2.0) con las 4 herramientas cerradas (`create_order`, `create_payment_request`, `get_payment_status`, `list_orders`).
-- `GET` y `POST /callbacks/whatsapp` — adaptador opcional de WhatsApp Business Cloud API (`hub.challenge`, firma `X-Hub-Signature-256`, filtro `phone_number_id`, dedupe `wamid`, flujo sin autoaprobación, alerta aislada a ayudantes y revocación inmediata).
+- `GET` y `POST /callbacks/whatsapp` — adaptador opcional de WhatsApp Business Cloud API (`hub.challenge`, firma `X-Hub-Signature-256`, filtro `phone_number_id`, dedupe `wamid`, memoria multi-turno `db/010`, modo opcional Early Beta multi-tenant `beta-*`, entrega automática de QR PNG en 2 burbujas, flujo sin autoaprobación, alerta aislada a ayudantes y revocación inmediata).
 - `POST /callbacks/pey/{binding}` — con el adaptador habilitado, guarda el aviso firmado (`codi.qr.payment_received`, `codi.pn.payment_received`, `bank_account.updated`). El servidor inicia un trabajador que recupera pendientes y verifica la transacción antes de aplicar el abono (anticipo y saldo en `db/009`).
 
 ### Paso C · Conectar cliente MCP local (`stdio`)
@@ -118,9 +120,9 @@ MCP o la vista de cocina accedan a credenciales de Pey o al estado financiero.
    uv run pytest -q
    ```
    El arnés levanta un clúster temporal de PostgreSQL 17 en loopback, bloquea cualquier conexión
-   saliente no-loopback (`tests/conftest.py`) y ejecuta `144` pruebas de contrato, concurrencia,
-   emisión QR/Push, conciliación (anticipo y saldo), journeys E2E, recuperación, propiedades
-   Hypothesis y seguridad negativa.
+   saliente no-loopback (`tests/conftest.py`) y ejecuta `153` pruebas de contrato, concurrencia,
+   emisión QR/Push, conciliación (anticipo y saldo), Early Beta multi-tenant, journeys E2E,
+   recuperación, propiedades Hypothesis y seguridad negativa.
    La prueba de arranque e integración se puede repetir con
    `uv run pytest -q tests/journeys/test_runtime_and_bundle.py -k automatically`.
    Comprueba dos solicitudes de MXN 350, un aviso firmado de prueba, una sola aplicación y dos
@@ -154,16 +156,16 @@ MCP o la vista de cocina accedan a credenciales de Pey o al estado financiero.
 ## 5. Declaración de componentes previos y de terceros
 
 ### Código original desarrollado para el hackatón
-- Todo el núcleo de dominio, migraciones PostgreSQL (`db/001`–`db/009`), servicios de identidad,
+- Todo el núcleo de dominio, migraciones PostgreSQL (`db/001`–`db/010`), servicios de identidad,
   pedidos concurrentes, adaptador de Pey (QR + Push + onboarding), trabajador de conciliación, rutas
   web/REST, servidor MCP privado, empaquetador público, especificación formal
-  `specs/formal/pedidos/OrderEdits.tla` y suite de pruebas (`tests/`, `144` pruebas) fueron escritos
+  `specs/formal/pedidos/OrderEdits.tla` y suite de pruebas (`tests/`, `153` pruebas) fueron escritos
   originalmente por el equipo para este proyecto.
 
 ### Dependencias de código abierto y herramientas de terceros
 - **Runtime:** Python 3.12, FastAPI, Uvicorn, PostgreSQL 17, `psycopg` (psycopg 3), Pydantic v2,
   `httpx`, `standardwebhooks` (verificación HMAC Standard Webhooks), `mcp` (Model Context Protocol
-  Python SDK 2.x), `python-multipart` y `segno` (generación SVG local de códigos QR CoDi).
+  Python SDK 2.x), `python-multipart` y `segno` (generación local SVG y PNG RGB 8-bit de códigos QR CoDi).
 - **Verificación y calidad:** `pytest`, `hypothesis`, `ruff`, `mypy`, `import-linter` y `tla2tools`
   (TLC 2.19) para verificación formal local del modelo de edición concurrente.
 - **API externa:** API CoDi y webhooks de **Pey** (`docs.pey.mx`). No se reutiliza ni copia código
