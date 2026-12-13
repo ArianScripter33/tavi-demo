@@ -1404,7 +1404,17 @@ def test_approve_emits_qr_png_and_push_confirmation_to_whatsapp(dsn: str) -> Non
     assert r_qr.status_code == 200
     assert "También enviamos este código QR listo para reenviar a tu WhatsApp" in r_qr.text
     assert len(wa_media_uploads) == 1
-    assert b"\x89PNG" in wa_media_uploads[0]
+    png_idx = wa_media_uploads[0].find(b"\x89PNG\r\n\x1a\n")
+    assert png_idx >= 0
+    import struct
+
+    w_px, h_px, bit_depth, color_type = struct.unpack(
+        ">IIBB", wa_media_uploads[0][png_idx + 16 : png_idx + 26]
+    )
+    assert w_px > 200
+    assert h_px == w_px
+    assert bit_depth == 8
+    assert color_type == 2
     assert len(wa_messages) == 2
     assert wa_messages[0]["type"] == "text"
     assert "Reenvía SOLO la siguiente imagen" in str(wa_messages[0]["text"]["body"])  # type: ignore[index]

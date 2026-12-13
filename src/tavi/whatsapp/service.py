@@ -1,10 +1,12 @@
 from __future__ import annotations
 
-import io
 import json
+import logging
 import re
+import struct
 import time
 import uuid
+import zlib
 from typing import Any, Literal, cast
 
 import segno
@@ -36,6 +38,7 @@ from tavi.whatsapp.webhook import (
     verify_hub_signature_256,
 )
 
+_LOGGER = logging.getLogger(__name__)
 _UNLINKED_BUTTONS: list[ReplyButton] = [
     ReplyButton(id="wa_example", title="Ver ejemplo"),
     ReplyButton(id="wa_connect_mcp", title="Conectar agentes"),
@@ -68,6 +71,30 @@ _RESET_MEMORY_COMMANDS: frozenset[str] = frozenset(
         "reset chat",
     }
 )
+
+
+def _render_qr_rgb8_png(qr_payload: str, *, scale: int = 10, border: int = 4) -> bytes:
+    """Render an 8-bit RGB PNG (bit_depth=8, color_type=2) required by WhatsApp Cloud API."""
+    qr = segno.make(qr_payload.strip(), error="m")
+    rows = [list(row) for row in qr.matrix_iter(scale=scale, border=border)]
+    height = len(rows)
+    width = len(rows[0]) if height else 0
+    raw = bytearray()
+    black = b"\x00\x00\x00"
+    white = b"\xff\xff\xff"
+    for row in rows:
+        raw.append(0)
+        raw.extend(b"".join(black if bit else white for bit in row))
+
+    def _chunk(chunk_type: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    idat = zlib.compress(bytes(raw), level=6)
+    return (
+        b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+    )
 
 
 def _canonical_session_wa_hash(wa_id: str) -> str:
@@ -329,13 +356,10 @@ class WhatsAppChannelService:
                 )
             return res.ok
 
-        buf = io.BytesIO()
         try:
-            qr = segno.make(notice.provider_qr_string.strip(), error="m")
-            qr.save(buf, kind="png", scale=10, border=4)
+            png_bytes = _render_qr_rgb8_png(notice.provider_qr_string, scale=10, border=4)
         except Exception:
             return False
-        png_bytes = buf.getvalue()
         safe_ref = re.sub(r"[^A-Za-z0-9_-]", "", notice.reference) or "tavi"
         media_id = self._client.upload_media_png(
             png_bytes=png_bytes,
@@ -679,6 +703,29 @@ class WhatsAppChannelService:
             payload = json.loads(raw_body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ValidationError("WhatsApp webhook body must be valid UTF-8 JSON") from exc
+
+        if isinstance(payload, dict):
+            for entry in payload.get("entry") or []:
+                if not isinstance(entry, dict):
+                    continue
+                for change in entry.get("changes") or []:
+                    if not isinstance(change, dict):
+                        continue
+                    val = change.get("value")
+                    if not isinstance(val, dict):
+                        continue
+                    for st in val.get("statuses") or []:
+                        if isinstance(st, dict) and st.get("status") == "failed":
+                            errs = st.get("errors") or []
+                            codes = [
+                                f"{e.get('code')}:{e.get('title', '')}"
+                                for e in errs
+                                if isinstance(e, dict)
+                            ]
+                            _LOGGER.warning(
+                                "WhatsApp async delivery failed status=failed errors=%s",
+                                ",".join(codes) or "unknown",
+                            )
 
         messages = parse_webhook_payload(payload)
         processed = 0
