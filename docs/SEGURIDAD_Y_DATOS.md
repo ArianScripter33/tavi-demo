@@ -51,7 +51,7 @@ Hay dos productos con economías y derechos de uso diferentes.
 
 **Ejemplo aritmético para DR-10.** Con una cuota hipotética de MXN 200 mensuales y un ingreso neto hipotético de MXN 80 por mil impresiones vendidas, igualar la cuota exigiría 2,500 impresiones vendidas por comercio al mes, antes de otros gastos. Ninguna de esas tarifas es una cotización. Un patrocinio fijo por aparecer en un catálogo voluntario tiene otra economía, que requiere un anunciante dispuesto a contratarlo.
 
-## Controles implementados adicionales (12 de diciembre de 2026)
+## Controles implementados adicionales (12–13 de diciembre de 2026)
 
 | Superficie / Dato | Control mecánico implementado | Verificación automatizada |
 | --- | --- | --- |
@@ -62,3 +62,19 @@ Hay dos productos con economías y derechos de uso diferentes.
 | Alertas proactivas de WhatsApp (dueña y ayudante) | Targets en memoria con TTL de 24 h (cero teléfonos crudos en PostgreSQL). Antes de cada envío se revalida en PostgreSQL enlace, membresía y grant vigentes; la alerta del ayudante contiene exclusivamente folio, producto y `Listo para preparar` (cero alias, cero montos, cero datos bancarios). | `tests/journeys/test_dr14_features.py`, `tests/whatsapp/test_whatsapp_cloud_api.py` |
 | Webhooks WhatsApp y `bank_account.updated` | WhatsApp verifica `X-Hub-Signature-256` en bytes crudos, filtra `metadata.phone_number_id` y deduplica `wamid` en `run_in_threadpool`. `bank_account.updated` exige lease vigente (`locked_until > clock_timestamp()`) antes de mutar `shops`. `TAVI_PEY_ALLOW_TEST_ACCOUNT_NULL_ID` permanece apagado por defecto y exige coincidencia exacta en `externalMetadata.tavi_attempt_ref`. | `tests/whatsapp/test_whatsapp_cloud_api.py`, `tests/journeys/test_public_demo_boot.py` |
 | Memoria multi-turno, perfil del comercio y Early Beta (`db/010`) | `whatsapp_chat_turns` se indexa por clave canónica `person:<id>` para borrar el 100% de turnos al revocar (incluyendo variantes MX `521`); `shop_business_memory` rechaza frases de inyección de instrucciones y se inyecta delimitada como dato no confiable; `TAVI_ENABLE_WHATSAPP_SELF_SERVE_BETA` se rechaza al arrancar si hay credenciales de Pey y `POST /approve/{id}/simulate-paid` devuelve `403` ante cualquier emisor Pey activo. Aviso público en `GET /privacidad`. | `tests/whatsapp/test_whatsapp_cloud_api.py`, `tests/journeys/test_public_demo_boot.py` |
+| Notas de voz efímeras (`gemini-transcribe-1`) | Descarga autenticada en memoria RAM (`<= 5 MiB`) restringida a lista blanca de hosts de Meta (protección SSRF sin redirecciones), transcripción con `store=false`, sin escritura en disco ni PostgreSQL, y sometida a la misma guardia PII pre-LLM y no custodial que el texto. | `tests/whatsapp/test_whatsapp_cloud_api.py` |
+| Rate-limiter por remitente en Early Beta / Live Mode | Ventana deslizante en memoria indexada únicamente por `wa_id_hash` (`25` mensajes y `8` audios cada `10 min`, aviso único anti-amplificación) sin almacenar números telefónicos en texto plano. | `tests/whatsapp/test_whatsapp_cloud_api.py` |
+
+## Postura criptográfica real del MVP (Zero-Storage + Hashing vs. PQC) y minimización LFPDPPP
+
+Ningún sistema es «inhackeable». La postura de seguridad de TAVI desde el Día 0 consiste en **minimizar la superficie de ataque y los vectores de reidentificación antes de necesitar esquemas de cifrado complejos**: lo que nunca se retiene en base de datos ni en disco no puede filtrarse ni descifrarse en el futuro.
+
+- **Qué corre hoy en código (`src/tavi/`):**
+  - **Zero-Storage de PII financiera y de voz:** la CLABE completa de 18 dígitos, el teléfono celular del pagador en Push CoDi, los audios de notas de voz y las contraseñas bancarias jamás se persisten en PostgreSQL ni en disco; se validan o procesan exclusivamente en memoria RAM y se descartan.
+  - **Hashing irreversible `SHA-256` y CSPRNG de 256 bits:** sesiones web, tokens MCP (`client_token`), códigos de acceso de un solo uso (`secrets.token_urlsafe(32)`) y `wa_id_hash` se almacenan únicamente como huella `SHA-256`.
+  - **Autenticación simétrica `HMAC-SHA256` en tiempo constante (`hmac.compare_digest`):** verificación criptográfica de webhooks entrantes de Meta (`X-Hub-Signature-256`), Pey (`Standard Webhooks`) y tokens CSRF.
+- **Por qué *Zero-Storage* ofrece mejor postura legal que retener PII incluso con PQC:** almacenar datos patrimoniales, financieros o teléfonos de compradores finales bajo cifrado simétrico cuántico-resistente (`AES-256-GCM`) o algoritmos post-cuánticos asimétricos de NIST (`ML-KEM` / `ML-DSA`, FIPS 203/204) **no elimina** las obligaciones de consentimiento expreso, gestión de derechos ARCO ni notificación de brechas ante la **LFPDPPP** (arts. 2, 7–15). No retener el dato desde origen reduce de raíz tanto el impacto técnico de una intrusión como la exposición regulatoria.
+- **Controles criptográficos pendientes para Fase 2 (transparencia):**
+  1. Evolucionar `wa_id_hash` de `SHA-256` simple a **`HMAC-SHA256` con *pepper* secreto en KMS** para cerrar ataques de fuerza bruta sobre el espacio finito de teléfonos mexicanos de 10 dígitos (`10^10` combinaciones).
+  2. Persistir destinos temporales de alerta de WhatsApp mediante **cifrado autenticado `AES-256-GCM` (AEAD) + TTL 24 h** para sobrevivir reinicios del servidor sin texto plano.
+  3. Auditar la negociación **TLS híbrido post-cuántico (`X25519MLKEM768`)** en los bordes gestionados de producción.

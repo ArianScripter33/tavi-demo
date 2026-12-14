@@ -1,8 +1,23 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Any
 
 from tavi.domain.models import OrderRecord
+
+
+def next_order_reference(
+    existing_refs: Iterable[str],
+    *,
+    prefix: str = "C",
+    start: int = 19,
+) -> str:
+    """Return the lowest unused sequential order reference (e.g. C19, C20)."""
+    normalized = {ref.strip().upper() for ref in existing_refs if ref and ref.strip()}
+    idx = start
+    while f"{prefix}{idx}".upper() in normalized:
+        idx += 1
+    return f"{prefix}{idx}"
 
 
 def _deposit_status(order: OrderRecord) -> str:

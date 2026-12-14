@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import time
 from collections.abc import Callable
 from typing import Any, TypeVar
 
+from tavi.domain.errors import ConflictError
 from tavi.domain.models import ActorContext, RequestPurpose
 from tavi.domain.ports import IdentityPort, OrderPort
+from tavi.domain.projections import next_order_reference
 
 _LOGGER = logging.getLogger(__name__)
 _T = TypeVar("_T")
@@ -91,28 +94,83 @@ class TaviMcpServer:
         *,
         client_token: str,
         idempotency_key: str,
-        reference: str,
         product: str,
         total_cents: int,
         deposit_cents: int,
+        reference: str = "",
         customer_alias: str = "",
         delivery_date: str | None = None,
         order_id: str | None = None,
     ) -> dict[str, Any]:
+        def _create(actor: ActorContext) -> dict[str, Any]:
+            explicit_ref = reference.strip()
+            if explicit_ref or actor.role != "owner" or "orders:write" not in actor.scopes:
+                return self._orders.create_order(
+                    actor=actor,
+                    idempotency_key=idempotency_key,
+                    reference=reference,
+                    product=product,
+                    total_cents=total_cents,
+                    deposit_cents=deposit_cents,
+                    customer_alias=customer_alias,
+                    delivery_date=delivery_date,
+                    order_id=order_id,
+                )
+
+            auto_fp = hashlib.sha256(
+                json.dumps(
+                    {
+                        "reference": "__auto__",
+                        "product": product,
+                        "total_cents": total_cents,
+                        "deposit_cents": deposit_cents,
+                        "customer_alias": customer_alias,
+                        "delivery_date": delivery_date,
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=True,
+                ).encode("utf-8")
+            ).hexdigest()
+
+            existing_refs: set[str] = set()
+            for page_idx in range(10):
+                page = self._orders.list_orders(
+                    actor=actor,
+                    limit=100,
+                    offset=page_idx * 100,
+                )
+                existing_refs.update(
+                    str(o["reference"]).strip().upper() for o in page if o.get("reference")
+                )
+                if len(page) < 100:
+                    break
+
+            for attempt in range(5):
+                candidate = next_order_reference(existing_refs)
+                try:
+                    return self._orders.create_order(
+                        actor=actor,
+                        idempotency_key=idempotency_key,
+                        reference=candidate,
+                        product=product,
+                        total_cents=total_cents,
+                        deposit_cents=deposit_cents,
+                        customer_alias=customer_alias,
+                        delivery_date=delivery_date,
+                        order_id=order_id,
+                        command_fingerprint=auto_fp,
+                    )
+                except ConflictError:
+                    if attempt == 4:
+                        raise
+                    existing_refs.add(candidate.upper())
+            raise ConflictError("Could not allocate a unique order reference")
+
         return self._run_tool(
             tool_name="create_order",
             client_token=client_token,
-            fn=lambda actor: self._orders.create_order(
-                actor=actor,
-                idempotency_key=idempotency_key,
-                reference=reference,
-                product=product,
-                total_cents=total_cents,
-                deposit_cents=deposit_cents,
-                customer_alias=customer_alias,
-                delivery_date=delivery_date,
-                order_id=order_id,
-            ),
+            fn=_create,
         )
 
     def create_payment_request(

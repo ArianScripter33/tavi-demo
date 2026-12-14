@@ -8,6 +8,11 @@ from tavi.chat.config import OpenRouterConfig
 from tavi.domain.errors import ValidationError
 from tavi.pey.config import PeyIntegrationConfig
 from tavi.whatsapp.config import WhatsAppCloudConfig
+from tavi.whatsapp.transcribe import (
+    DEFAULT_GEMINI_BASE_URL,
+    DEFAULT_GEMINI_TRANSCRIBE_MODEL,
+    GeminiTranscribeConfig,
+)
 
 
 @dataclass(frozen=True)
@@ -40,6 +45,9 @@ class RuntimeSettings:
     openrouter_model: str = "meta/muse-ember-1.1:free"
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
     openrouter_reasoning_effort: str = "medium"
+    gemini_api_key: str | None = field(default=None, repr=False)
+    gemini_transcribe_model: str = DEFAULT_GEMINI_TRANSCRIBE_MODEL
+    gemini_base_url: str = DEFAULT_GEMINI_BASE_URL
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> RuntimeSettings:
@@ -110,6 +118,19 @@ class RuntimeSettings:
             raise ValidationError(
                 "TAVI_OPENROUTER_REASONING_EFFORT must be 'low', 'medium', or 'high'"
             )
+        gemini_api_key = (
+            source.get("TAVI_GEMINI_API_KEY", "").strip()
+            or source.get("GEMINI_API_KEY", "").strip()
+            or None
+        )
+        gemini_model = (
+            source.get("TAVI_GEMINI_TRANSCRIBE_MODEL", DEFAULT_GEMINI_TRANSCRIBE_MODEL).strip()
+            or DEFAULT_GEMINI_TRANSCRIBE_MODEL
+        )
+        gemini_base_url = (
+            source.get("TAVI_GEMINI_BASE_URL", DEFAULT_GEMINI_BASE_URL).strip()
+            or DEFAULT_GEMINI_BASE_URL
+        )
 
         return cls(
             database_url=database_url,
@@ -145,6 +166,9 @@ class RuntimeSettings:
             openrouter_model=or_model,
             openrouter_base_url=or_base_url,
             openrouter_reasoning_effort=or_reasoning,
+            gemini_api_key=gemini_api_key,
+            gemini_transcribe_model=gemini_model,
+            gemini_base_url=gemini_base_url,
         )
 
     def to_pey_config(self) -> PeyIntegrationConfig | None:
@@ -195,4 +219,13 @@ class RuntimeSettings:
             base_url=self.openrouter_base_url,
             reasoning_effort=self.openrouter_reasoning_effort,
             app_url=self.public_base_url,
+        )
+
+    def to_gemini_transcribe_config(self) -> GeminiTranscribeConfig | None:
+        if not self.gemini_api_key:
+            return None
+        return GeminiTranscribeConfig(
+            api_key=self.gemini_api_key,
+            model=self.gemini_transcribe_model,
+            base_url=self.gemini_base_url,
         )

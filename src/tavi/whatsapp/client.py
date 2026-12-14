@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -14,9 +16,29 @@ _LOGGER = logging.getLogger(__name__)
 _MAX_BUTTONS = 3
 _MAX_BUTTON_TITLE = 20
 _MAX_BUTTON_ID = 256
+_MAX_LIST_SECTIONS = 10
+_MAX_LIST_ROWS = 10
+_MAX_LIST_ROW_ID = 200
+_MAX_LIST_TITLE = 24
+_MAX_LIST_DESCRIPTION = 72
+_MAX_LIST_BUTTON = 20
 _MAX_INTERACTIVE_BODY = 1024
 _MAX_HEADER_FOOTER = 60
 _MAX_TEXT_BODY = 4096
+_MEDIA_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_MAX_DOWNLOAD_BYTES = 5 * 1024 * 1024
+_ALLOWED_MEDIA_HOST_SUFFIXES: tuple[str, ...] = (
+    ".fbsbx.com",
+    ".fbcdn.net",
+    ".facebook.com",
+    ".whatsapp.net",
+)
+
+
+@dataclass(frozen=True)
+class DownloadedMedia:
+    content: bytes
+    mime_type: str
 
 
 @dataclass(frozen=True)
@@ -29,6 +51,33 @@ class ReplyButton:
             raise ValidationError("ReplyButton id must be 1-256 characters")
         if not (1 <= len(self.title) <= _MAX_BUTTON_TITLE):
             raise ValidationError("ReplyButton title must be 1-20 characters")
+
+
+@dataclass(frozen=True)
+class ListRow:
+    id: str
+    title: str
+    description: str = ""
+
+    def __post_init__(self) -> None:
+        if not (1 <= len(self.id) <= _MAX_LIST_ROW_ID):
+            raise ValidationError("ListRow id must be 1-200 characters")
+        if not (1 <= len(self.title) <= _MAX_LIST_TITLE):
+            raise ValidationError("ListRow title must be 1-24 characters")
+        if len(self.description) > _MAX_LIST_DESCRIPTION:
+            raise ValidationError("ListRow description must be at most 72 characters")
+
+
+@dataclass(frozen=True)
+class ListSection:
+    title: str
+    rows: list[ListRow]
+
+    def __post_init__(self) -> None:
+        if not (1 <= len(self.title) <= _MAX_LIST_TITLE):
+            raise ValidationError("ListSection title must be 1-24 characters")
+        if not (1 <= len(self.rows) <= _MAX_LIST_ROWS):
+            raise ValidationError("ListSection requires 1-10 rows")
 
 
 @dataclass(frozen=True)
@@ -301,3 +350,161 @@ class WhatsAppCloudClient:
             "interactive": interactive,
         }
         return self._post_message(payload)
+
+    def send_interactive_list(
+        self,
+        *,
+        to_wa_id: str,
+        body: str,
+        button_text: str,
+        sections: list[ListSection],
+        header: str | None = None,
+        footer: str | None = None,
+    ) -> WhatsAppOutboundResult:
+        if not (1 <= len(button_text) <= _MAX_LIST_BUTTON):
+            raise ValidationError("WhatsApp interactive list button_text must be 1-20 characters")
+        if not (1 <= len(sections) <= _MAX_LIST_SECTIONS):
+            raise ValidationError("WhatsApp interactive list requires 1-10 sections")
+        total_rows = sum(len(sec.rows) for sec in sections)
+        if not (1 <= total_rows <= _MAX_LIST_ROWS):
+            raise ValidationError("WhatsApp interactive list requires 1-10 total rows")
+        if not body.strip() or len(body) > _MAX_INTERACTIVE_BODY:
+            raise ValidationError("WhatsApp interactive body must be 1-1024 characters")
+        if header is not None and len(header) > _MAX_HEADER_FOOTER:
+            raise ValidationError("WhatsApp interactive header must be at most 60 characters")
+        if footer is not None and len(footer) > _MAX_HEADER_FOOTER:
+            raise ValidationError("WhatsApp interactive footer must be at most 60 characters")
+
+        cleaned_to = normalize_wa_id(to_wa_id)
+        serialized_sections: list[dict[str, Any]] = []
+        for sec in sections:
+            rows_payload: list[dict[str, str]] = []
+            for row in sec.rows:
+                entry: dict[str, str] = {"id": row.id, "title": row.title}
+                if row.description.strip():
+                    entry["description"] = row.description.strip()
+                rows_payload.append(entry)
+            serialized_sections.append({"title": sec.title, "rows": rows_payload})
+
+        interactive: dict[str, Any] = {
+            "type": "list",
+            "body": {"text": body},
+            "action": {
+                "button": button_text,
+                "sections": serialized_sections,
+            },
+        }
+        if header is not None:
+            interactive["header"] = {"type": "text", "text": header}
+        if footer is not None:
+            interactive["footer"] = {"text": footer}
+
+        payload: dict[str, Any] = {
+            "messaging_product": "whatsapp",
+            "recipient_type": "individual",
+            "to": cleaned_to,
+            "type": "interactive",
+            "interactive": interactive,
+        }
+        return self._post_message(payload)
+
+    def _is_allowed_media_url(self, media_url: str) -> bool:
+        parsed = urlsplit(media_url.strip())
+        host = (parsed.hostname or "").lower()
+        if not host:
+            return False
+        base_host = (urlsplit(self._config.base_url).hostname or "").lower()
+        if parsed.scheme == "http":
+            return bool(base_host and host == base_host)
+        if parsed.scheme != "https":
+            return False
+        if base_host and host == base_host:
+            return True
+        return any(host.endswith(suffix) for suffix in _ALLOWED_MEDIA_HOST_SUFFIXES)
+
+    def download_media(
+        self,
+        *,
+        media_id: str,
+        max_bytes: int = _MAX_DOWNLOAD_BYTES,
+    ) -> DownloadedMedia | None:
+        """Two-step authenticated Meta media download with strict SSRF host & size guards."""
+        cleaned_id = media_id.strip()
+        if not _MEDIA_ID_RE.fullmatch(cleaned_id):
+            _LOGGER.warning("Rejected malformed WhatsApp media_id")
+            return None
+
+        meta_endpoint = f"/{self._config.graph_api_version}/{cleaned_id}"
+        headers = {
+            "Authorization": f"Bearer {self._config.access_token}",
+            "Accept": "application/json",
+        }
+        timeout = httpx.Timeout(
+            connect=self._config.connect_timeout_seconds,
+            read=max(15.0, self._config.read_timeout_seconds),
+            write=self._config.connect_timeout_seconds,
+            pool=self._config.connect_timeout_seconds,
+        )
+        with httpx.Client(
+            base_url=self._config.base_url,
+            timeout=timeout,
+            transport=self._transport,
+            follow_redirects=False,
+        ) as client:
+            try:
+                meta_resp = client.get(meta_endpoint, headers=headers)
+            except httpx.HTTPError as exc:
+                _LOGGER.warning("WhatsApp media metadata lookup error=%s", type(exc).__name__)
+                return None
+            if not (200 <= meta_resp.status_code < 300):
+                _LOGGER.warning(
+                    "WhatsApp media metadata lookup failed status=%s", meta_resp.status_code
+                )
+                return None
+            try:
+                meta_data = meta_resp.json()
+            except ValueError:
+                return None
+            if not isinstance(meta_data, dict):
+                return None
+
+            download_url = str(meta_data.get("url") or "").strip()
+            mime_type = str(meta_data.get("mime_type") or "").strip()
+            file_size = meta_data.get("file_size")
+            if isinstance(file_size, int) and file_size > max_bytes:
+                _LOGGER.warning("WhatsApp media exceeds max_bytes size=%s", file_size)
+                return None
+            if not download_url or not self._is_allowed_media_url(download_url):
+                _LOGGER.warning("Blocked disallowed WhatsApp media download URL")
+                return None
+
+        with httpx.Client(
+            timeout=timeout,
+            transport=self._transport,
+            follow_redirects=False,
+        ) as dl_client:
+            try:
+                with dl_client.stream(
+                    "GET",
+                    download_url,
+                    headers={"Authorization": f"Bearer {self._config.access_token}"},
+                ) as dl_resp:
+                    if not (200 <= dl_resp.status_code < 300):
+                        _LOGGER.warning(
+                            "WhatsApp media binary download failed status=%s", dl_resp.status_code
+                        )
+                        return None
+                    buf = bytearray()
+                    for chunk in dl_resp.iter_bytes():
+                        if len(buf) + len(chunk) > max_bytes:
+                            _LOGGER.warning("WhatsApp media stream exceeded max_bytes")
+                            return None
+                        buf.extend(chunk)
+                    resolved_mime = mime_type or str(dl_resp.headers.get("content-type") or "")
+            except httpx.HTTPError as exc:
+                _LOGGER.warning("WhatsApp media binary download error=%s", type(exc).__name__)
+                return None
+
+        if not buf:
+            return None
+        return DownloadedMedia(content=bytes(buf), mime_type=resolved_mime.strip())

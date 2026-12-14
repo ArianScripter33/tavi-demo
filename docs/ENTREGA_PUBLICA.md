@@ -120,9 +120,9 @@ MCP o la vista de cocina accedan a credenciales de Pey o al estado financiero.
    uv run pytest -q
    ```
    El arnés levanta un clúster temporal de PostgreSQL 17 en loopback, bloquea cualquier conexión
-   saliente no-loopback (`tests/conftest.py`) y ejecuta `157` pruebas de contrato, concurrencia,
-   emisión QR/Push, conciliación (anticipo y saldo), Early Beta multi-tenant, journeys E2E,
-   recuperación, propiedades Hypothesis y seguridad negativa.
+   saliente no-loopback (`tests/conftest.py`) y ejecuta `163` pruebas de contrato, concurrencia,
+   emisión QR/Push, conciliación (anticipo y saldo), Early Beta multi-tenant (rate-limiter y notas
+   de voz `gemini-transcribe-1`), journeys E2E, recuperación, propiedades Hypothesis y seguridad negativa.
    La prueba de arranque e integración se puede repetir con
    `uv run pytest -q tests/journeys/test_runtime_and_bundle.py -k automatically`.
    Comprueba dos solicitudes de MXN 350, un aviso firmado de prueba, una sola aplicación y dos
@@ -159,8 +159,8 @@ MCP o la vista de cocina accedan a credenciales de Pey o al estado financiero.
 - Todo el núcleo de dominio, migraciones PostgreSQL (`db/001`–`db/010`), servicios de identidad,
   pedidos concurrentes, adaptador de Pey (QR + Push + onboarding), trabajador de conciliación, rutas
   web/REST, servidor MCP privado, empaquetador público, especificación formal
-  `specs/formal/pedidos/OrderEdits.tla` y suite de pruebas (`tests/`, `157` pruebas) fueron escritos
-  originalmente por el equipo para este proyecto.
+  `specs/formal/pedidos/OrderEdits.tla` y suite de pruebas (`tests/`, `163` pruebas) fueron escritos
+  originalmente por el autor (participante único: Arian Pedroza) para este proyecto.
 
 ### Dependencias de código abierto y herramientas de terceros
 - **Runtime:** Python 3.12, FastAPI, Uvicorn, PostgreSQL 17, `psycopg` (psycopg 3), Pydantic v2,
@@ -170,5 +170,10 @@ MCP o la vista de cocina accedan a credenciales de Pey o al estado financiero.
   (TLC 2.19) para verificación formal local del modelo de edición concurrente.
 - **API externa:** API CoDi y webhooks de **Pey** (`docs.pey.mx`). No se reutiliza ni copia código
   de terceros competidores.
-- **Adaptadores opcionales:** WhatsApp Business Cloud API y OpenRouter. La evaluación local
+- **Adaptadores opcionales:** WhatsApp Business Cloud API, OpenRouter y Google Gemini API
+  (`gemini-transcribe-1` para transcripción efímera en memoria de notas de voz). La evaluación local
   desactiva esos adaptadores y usa el enrutador conversacional local.
+- **Herramientas de asistencia en investigación y desarrollo:** Se utilizaron herramientas de
+  investigación asistida (Gemini Deep Research) y asistentes de codificación y auditoría bajo
+  arquitectura, decisiones de producto, revisión de código, modelado formal TLA+/TLC y verificación
+  determinista dirigidas íntegramente por el autor.

@@ -106,6 +106,11 @@ def test_public_demo_runtime_app_boots_and_serves_juror_surfaces(dsn: str) -> No
         ):
             resp = client.get(path)
             assert resp.status_code == 200, f"Expected 200 for {path}, got {resp.status_code}"
+        for head_path in ("/", "/privacidad", "/ficha", "/healthz", "/evidencia"):
+            head_resp = client.head(head_path)
+            assert head_resp.status_code == 200, (
+                f"Expected 200 for HEAD {head_path}, got {head_resp.status_code}"
+            )
         manifest = client.get("/.well-known/tavi-agent.json").json()
         assert manifest["onboarding_url"] == "https://tavi-demo.onrender.com/onboarding-codi"
 

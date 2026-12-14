@@ -38,7 +38,7 @@
       reposteria: {
         id: "reposteria",
         divider: "Repostería artesanal · Sofía y su ayudante Beto (26/30)",
-        banner: "Escenario real · Miércoles mediodía: llegan dos anticipos idénticos de MXN 350.00 y el ayudante en cocina espera luz verde sin acceso a tu cuenta bancaria.",
+        banner: "Escenario ilustrativo (datos sintéticos) · Miércoles mediodía: llegan dos anticipos idénticos de MXN 350.00 y el ayudante en cocina espera luz verde sin acceso a tu cuenta bancaria.",
         roleEyebrow: "Misma verdad en otro rol",
         roleTitle: "Vista Cocina · Beto",
         roleNote: "Cocina ve solo folio, producto y estado verificado del pedido asignado (sin nombres ni datos bancarios).",
@@ -75,7 +75,7 @@
       unas: {
         id: "unas",
         divider: "Estudio de uñas + venta social · Karla (26/30 · Protagonista)",
-        banner: "Escenario real · Viernes 4:45 p.m.: cancelación de último minuto (no-show de 2 h) + chamarra fiada («en la quincena te deposito»).",
+        banner: "Escenario ilustrativo (datos sintéticos) · Viernes 4:45 p.m.: cancelación de último minuto (no-show de 2 h) + chamarra fiada («en la quincena te deposito»).",
         roleEyebrow: "Memoria operativa de citas y saldos",
         roleTitle: "Agenda y saldos · Karla",
         roleNote: "Blinda bloques de 90–120 min contra no-shows con anticipo CoDi y despersonaliza el cobro de ropa fiada en quincena.",
@@ -112,7 +112,7 @@
       tecnico: {
         id: "tecnico",
         divider: "Técnico móvil AC y plomería · Martín y su ayudante (26/30)",
-        banner: "Escenario real · Ayudante termina instalación de minisplit (MXN 2,400) en Cumbres; clienta sin efectivo y prefiere no depositar al ayudante.",
+        banner: "Escenario ilustrativo (datos sintéticos) · Ayudante termina instalación de minisplit (MXN 2,400) en Cumbres; clienta sin efectivo y prefiere no depositar al ayudante.",
         roleEyebrow: "Cobro en domicilio sin hardware",
         roleTitle: "Vista Cuadrilla · Ayudante",
         roleNote: "El ayudante solo ve si el servicio quedó cobrado en la cuenta del dueño; cero efectivo en ruta y cero acceso bancario.",
@@ -148,7 +148,7 @@
       salud: {
         id: "salud",
         divider: "Fisioterapeuta / Psicólogo RESICO · Diego (24/30)",
-        banner: "Escenario real · Paciente exige pago electrónico para deducir la consulta anual + 2 citas de mañana sin confirmar con pago.",
+        banner: "Escenario ilustrativo (datos sintéticos) · Paciente exige pago electrónico para deducir la consulta anual + 2 citas de mañana sin confirmar con pago.",
         roleEyebrow: "Agenda clínica + interoperabilidad MCP",
         roleTitle: "Citas y resumen MCP · Diego",
         roleNote: "Cobros electrónicos deducibles (0% comisión vs. terminal) y resúmenes semanales consultables desde Claude o ChatGPT vía MCP.",
@@ -170,7 +170,7 @@
         confirmedReadyLabel: "Sesión conciliada",
         bonusLabel: "Ver resumen semanal vía MCP",
         bonusAction: "quincena",
-        quincenaReply: "Consulta vía servidor MCP desde Claude o ChatGPT (herramienta list_orders): 18 sesiones conciliadas esta semana por MXN 15,300.00 (MXN 0 de comisión, ahorro mensual proyectado ~MXN 2,000 vs. terminal). Pendientes de mañana: Laura (10:00 a.m.) y Carlos (6:00 p.m.).",
+        quincenaReply: "Consulta vía servidor MCP desde Claude o ChatGPT (herramienta list_orders): 18 sesiones conciliadas esta semana por MXN 15,300.00 (MXN 0 de comisión, ahorro aritmético ilustrativo ~MXN 2,000/mes vs. terminal). Pendientes de mañana: Laura (10:00 a.m.) y Carlos (6:00 p.m.).",
         chips: [
           { label: "Preparar cobro MXN 850", action: "prepare_primary", message: "Prepara el cobro CoDi de MXN 850 para Rodrigo" },
           { label: "Resumen semanal vía MCP", action: "quincena", message: "Muéstrame el resumen semanal conciliado vía MCP para mi contador" },
@@ -185,7 +185,7 @@
       floreria: {
         id: "floreria",
         divider: "Florería local por WhatsApp · Valeria (26/30 · #1 lente Pey+Banxico)",
-        banner: "Escenario real · Comprador 100% remoto por WhatsApp; debes confirmar el pago antes de cortar flor perecedera y mandar repartidor.",
+        banner: "Escenario ilustrativo (datos sintéticos) · Comprador 100% remoto por WhatsApp; debes confirmar el pago antes de cortar flor perecedera y mandar repartidor.",
         roleEyebrow: "Operación remota sin mermas",
         roleTitle: "Vista Repartidor · Entregas",
         roleNote: "El taller y el repartidor solo ven qué arreglo ya tiene pago verificado antes de cortar flor o salir a ruta.",
@@ -220,7 +220,7 @@
       mascotas: {
         id: "mascotas",
         divider: "Estética canina de barrio · Luna Pet (24/30)",
-        banner: "Escenario real · Mesa de grooming de 2 horas vacía si el dueño cancela sin aviso; clientela urbana bancarizada cada 3–4 semanas.",
+        banner: "Escenario ilustrativo (datos sintéticos) · Mesa de grooming de 2 horas vacía si el dueño cancela sin aviso; clientela urbana bancarizada cada 3–4 semanas.",
         roleEyebrow: "Agenda de mesas de grooming",
         roleTitle: "Vista Mesa Grooming · Luna",
         roleNote: "Protege cada mesa de 2 horas con anticipo CoDi de MXN 200 sin comisiones de link ni capturas perdidas.",

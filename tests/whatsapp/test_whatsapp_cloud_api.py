@@ -787,3 +787,681 @@ def test_whatsapp_typing_indicator_and_mx_521_retry(dsn: str) -> None:
     }
     assert raw_requests[1]["to"] == "5215663984554"
     assert raw_requests[2]["to"] == "525663984554"
+
+
+def test_whatsapp_markdown_normalizer_and_interactive_list_limits() -> None:
+    from tavi.domain.errors import ValidationError
+    from tavi.whatsapp.client import ListRow, ListSection
+    from tavi.whatsapp.service import normalize_whatsapp_markdown
+
+    raw = (
+        "### Resumen de hoy\n\n\n"
+        "* **A17 · Ana**: anticipo __MXN 350.00__\n"
+        "* Abre *https://tavi-demo.onrender.com/beta/enter?code=ab_cd&next=/approve/req_1* ya.\n"
+        "* También `https://tavi-demo.onrender.com/ficha`."
+    )
+    normalized = normalize_whatsapp_markdown(raw)
+    assert normalized == (
+        "*Resumen de hoy*\n\n"
+        "- *A17 · Ana*: anticipo *MXN 350.00*\n"
+        "- Abre https://tavi-demo.onrender.com/beta/enter?code=ab_cd&next=/approve/req_1 ya.\n"
+        "- También https://tavi-demo.onrender.com/ficha."
+    )
+    assert "**" not in normalized
+    assert "###" not in normalized
+
+    # Meta WhatsApp Cloud API list limits validation
+    with pytest.raises(ValidationError, match="1-24"):
+        ListRow(id="r1", title="x" * 25)
+    with pytest.raises(ValidationError, match="72"):
+        ListRow(id="r1", title="A17", description="d" * 73)
+    with pytest.raises(ValidationError, match="1-10"):
+        ListSection(title="Pedidos", rows=[])
+
+    captured: list[dict[str, Any]] = []
+
+    def _ok_handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"messages": [{"id": "wamid.list.1"}]})
+
+    cfg = WhatsAppCloudConfig(
+        phone_number_id=_TEST_PHONE_NUMBER_ID,
+        access_token=_TEST_ACCESS_VALUE,
+        app_secret=_TEST_APP_KEY,
+        verify_token=_TEST_VERIFY_VALUE,
+        base_url="https://graph.synthetic.local",
+    )
+    client = WhatsAppCloudClient(cfg, transport=httpx.MockTransport(_ok_handler))
+    res = client.send_interactive_list(
+        to_wa_id="5215512345678",
+        header="TAVI · Pedidos",
+        body="Elige un pedido:",
+        footer="Sin autoaprobación",
+        button_text="Elegir pedido",
+        sections=[
+            ListSection(
+                title="Pendientes",
+                rows=[ListRow(id="wa_prep_order:A17", title="A17 · Ana", description="MXN 350.00")],
+            )
+        ],
+    )
+    assert res.ok is True
+    assert captured[0]["type"] == "interactive"
+    assert captured[0]["interactive"]["type"] == "list"
+    assert captured[0]["interactive"]["action"]["button"] == "Elegir pedido"
+    assert captured[0]["interactive"]["action"]["sections"][0]["rows"][0]["id"] == (
+        "wa_prep_order:A17"
+    )
+    with pytest.raises(ValidationError, match="1-20"):
+        client.send_interactive_list(
+            to_wa_id="5215512345678",
+            body="Body",
+            button_text="b" * 21,
+            sections=[ListSection(title="S", rows=[ListRow(id="1", title="R")])],
+        )
+
+
+def test_whatsapp_early_beta_judge_interactive_flow_and_prefilled_wa_me(dsn: str) -> None:
+    # 1. Prefilled wa.me on landing + GET /whatsapp redirect (configured vs unconfigured)
+    app_no_wa, _ = _make_wa_app(dsn, public_base_url="https://tavi-demo.onrender.com")
+    with TestClient(app_no_wa) as client:
+        r_fallback = client.get("/whatsapp", follow_redirects=False)
+        assert r_fallback.status_code == 302
+        assert r_fallback.headers["location"] == "/simulador"
+
+    app_bare_wa, _ = _make_wa_app(
+        dsn,
+        public_base_url="https://tavi-demo.onrender.com",
+        whatsapp_wa_me_url="https://wa.me/5215511112222",
+    )
+    with TestClient(app_bare_wa) as client:
+        landing = client.get("/")
+        assert "https://wa.me/5215511112222?text=Hola%2C%20quiero%20probar%20TAVI" in landing.text
+        r_wa = client.get("/whatsapp", follow_redirects=False)
+        assert r_wa.status_code == 302
+        assert r_wa.headers["location"] == (
+            "https://wa.me/5215511112222?text=Hola%2C%20quiero%20probar%20TAVI"
+        )
+
+    app_custom_wa, _ = _make_wa_app(
+        dsn,
+        public_base_url="https://tavi-demo.onrender.com",
+        whatsapp_wa_me_url="https://wa.me/5215511112222?text=Custom",
+    )
+    with TestClient(app_custom_wa) as client:
+        r_custom = client.get("/whatsapp", follow_redirects=False)
+        assert r_custom.status_code == 302
+        assert r_custom.headers["location"] == "https://wa.me/5215511112222?text=Custom"
+
+    # 2. Early Beta interactive judge flow (buttons -> list -> approve -> simulate -> cocina)
+    identity = IdentityService(dsn)
+    orders = OrderService(dsn, identity)
+    sent: list[dict[str, Any]] = []
+
+    def _beta_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/media"):
+            return httpx.Response(200, json={"id": "media_beta_qr_1"})
+        parsed = json.loads(request.content.decode("utf-8"))
+        if parsed.get("status") != "read":
+            sent.append(parsed)
+        return httpx.Response(200, json={"messages": [{"id": f"wamid.beta.{len(sent)}"}]})
+
+    cfg = WhatsAppCloudConfig(
+        phone_number_id=_TEST_PHONE_NUMBER_ID,
+        access_token=_TEST_ACCESS_VALUE,
+        app_secret=_TEST_APP_KEY,
+        verify_token=_TEST_VERIFY_VALUE,
+        base_url="https://graph.synthetic.local",
+    )
+    wa_service = WhatsAppChannelService(
+        dsn,
+        config=cfg,
+        orders=orders,
+        client=WhatsAppCloudClient(cfg, transport=httpx.MockTransport(_beta_handler)),
+        public_base_url="https://tavi-demo.onrender.com",
+        chat_agent=DeterministicChatAgent(orders),
+        enable_self_serve_beta=True,
+        issue_beta_handoff=lambda sid, pid: identity.issue_beta_handoff_code(
+            shop_id=sid, person_id=pid
+        ),
+    )
+    beta_app = create_app(
+        dsn,
+        public_base_url="https://tavi-demo.onrender.com",
+        whatsapp_service=wa_service,
+        enable_beta_sandbox_approval=True,
+        on_beta_payment_simulated=wa_service.notify_payment_applied,
+    )
+
+    judge_phone = "5215544443333"
+    # Bare prefilled greeting -> instant 3-button welcome (single message, zero double-bubble)
+    raw_hi = _build_text_webhook(
+        wamid="wamid.judge.1",
+        sender=judge_phone,
+        body="Hola, quiero probar TAVI",
+    )
+    wa_service.handle_webhook(raw_body=raw_hi, signature_header=_sign_meta_payload(raw_hi))
+    assert len(sent) == 1
+    assert sent[-1]["type"] == "interactive"
+    assert sent[-1]["interactive"]["type"] == "button"
+    btn_ids = [b["reply"]["id"] for b in sent[-1]["interactive"]["action"]["buttons"]]
+    assert btn_ids == ["wa_charge_a17", "wa_list_orders", "wa_connect_mcp"]
+
+    # Owner "pendientes" and bare "cobrar" -> native interactive list
+    for idx, word in enumerate(("pendientes", "cobrar"), start=2):
+        raw_list = _build_text_webhook(wamid=f"wamid.judge.{idx}", sender=judge_phone, body=word)
+        wa_service.handle_webhook(raw_body=raw_list, signature_header=_sign_meta_payload(raw_list))
+        assert sent[-1]["type"] == "interactive"
+        assert sent[-1]["interactive"]["type"] == "list"
+        rows = sent[-1]["interactive"]["action"]["sections"][0]["rows"]
+        assert any(r["id"] == "wa_prep_order:A17" for r in rows)
+
+    # Tap list_reply wa_prep_order:A17 -> /beta/enter?...&next=/approve/... with 0 approvals
+    list_reply_raw = json.dumps(
+        {
+            "object": "whatsapp_business_account",
+            "entry": [
+                {
+                    "id": "waba_123",
+                    "changes": [
+                        {
+                            "field": "messages",
+                            "value": {
+                                "messaging_product": "whatsapp",
+                                "metadata": {"phone_number_id": _TEST_PHONE_NUMBER_ID},
+                                "messages": [
+                                    {
+                                        "id": "wamid.judge.4",
+                                        "from": judge_phone,
+                                        "timestamp": "1765300004",
+                                        "type": "interactive",
+                                        "interactive": {
+                                            "type": "list_reply",
+                                            "list_reply": {
+                                                "id": "wa_prep_order:A17",
+                                                "title": "A17 · Ana",
+                                            },
+                                        },
+                                    }
+                                ],
+                            },
+                        }
+                    ],
+                }
+            ],
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    wa_service.handle_webhook(
+        raw_body=list_reply_raw, signature_header=_sign_meta_payload(list_reply_raw)
+    )
+    prep_body = str(sent[-1]["text"]["body"])
+    assert "https://tavi-demo.onrender.com/beta/enter?" in prep_body
+    assert "next=%2Fapprove%2Freq_" in prep_body
+
+    # Tap "mi panel" and "ver cocina" -> 1-tap /beta/enter links
+    raw_panel = _build_text_webhook(wamid="wamid.judge.5", sender=judge_phone, body="mi panel")
+    wa_service.handle_webhook(raw_body=raw_panel, signature_header=_sign_meta_payload(raw_panel))
+    assert "next=%2Fpanel" in str(sent[-1]["text"]["body"])
+
+    raw_cocina = _build_text_webhook(wamid="wamid.judge.6", sender=judge_phone, body="ver cocina")
+    wa_service.handle_webhook(raw_body=raw_cocina, signature_header=_sign_meta_payload(raw_cocina))
+    assert "next=%2Fcocina" in str(sent[-1]["text"]["body"])
+
+    # Approve and simulate payment -> WhatsApp alert contains /beta/enter link to /cocina
+    import re
+
+    m_url = re.search(r"https://tavi-demo\.onrender\.com(/beta/enter\?[^\s]+)", prep_body)
+    assert m_url is not None
+    with TestClient(beta_app, base_url="https://tavi-demo.onrender.com") as judge_client:
+        r_enter = judge_client.get(m_url.group(1), follow_redirects=False)
+        assert r_enter.status_code == 303
+        approve_path = r_enter.headers["location"]
+        r_get = judge_client.get(approve_path)
+        csrf_m = re.search(r"name='csrf_token' value='([^']+)'", r_get.text)
+        assert csrf_m is not None
+        csrf_val = csrf_m.group(1)
+        assert (
+            judge_client.post(
+                approve_path, data={"csrf_token": csrf_val, "delivery_mode": "qr"}
+            ).status_code
+            == 200
+        )
+        assert (
+            judge_client.post(
+                f"{approve_path}/simulate-paid", data={"csrf_token": csrf_val}
+            ).status_code
+            == 200
+        )
+    alert_body = str(sent[-1]["text"]["body"])
+    assert "Abono CoDi verificado por Pey" in alert_body
+    assert "https://tavi-demo.onrender.com/beta/enter?" in alert_body
+    assert "next=%2Fcocina" in alert_body
+
+    # 3. Kitchen role isolation: plain text on "pendientes" & forbidden on "cobrar" / wa_charge_a17
+    judge_actor = wa_service._resolve_linked_actor(judge_phone)
+    assert judge_actor is not None
+    helper_id = judge_actor.person_id.replace("-owner-", "-helper-")
+    helper_grant_id, _ = identity.grant_client(
+        shop_id=judge_actor.shop_id,
+        person_id=helper_id,
+        client_name="beta-helper-wa",
+        scopes=["orders:read"],
+    )
+    helper_phone = "5215599998888"
+    wa_service.link_phone(
+        actor=judge_actor,
+        person_id=helper_id,
+        client_grant_id=helper_grant_id,
+        wa_id=helper_phone,
+    )
+    raw_k_list = _build_text_webhook(wamid="wamid.hk.1", sender=helper_phone, body="pendientes")
+    wa_service.handle_webhook(raw_body=raw_k_list, signature_header=_sign_meta_payload(raw_k_list))
+    assert sent[-1]["type"] == "text"
+    assert "A17" in str(sent[-1]["text"]["body"])
+    assert "Ana" not in str(sent[-1]["text"]["body"])
+
+    raw_k_charge = _build_button_webhook(
+        wamid="wamid.hk.2",
+        sender=helper_phone,
+        button_id="wa_charge_a17",
+        button_title="Cobrar A17 (Ana)",
+    )
+    wa_service.handle_webhook(
+        raw_body=raw_k_charge, signature_header=_sign_meta_payload(raw_k_charge)
+    )
+    assert "no tiene permiso" in str(sent[-1]["text"]["body"]).lower()
+
+
+def test_gemini_transcriber_payload_mime_normalization_and_error_handling() -> None:
+    from tavi.domain.errors import ValidationError
+    from tavi.whatsapp.transcribe import (
+        MAX_TRANSCRIBE_AUDIO_BYTES,
+        GeminiAudioTranscriber,
+        GeminiTranscribeConfig,
+        extract_interaction_text,
+        normalize_audio_mime_type,
+    )
+
+    assert normalize_audio_mime_type("audio/ogg; codecs=opus") == "audio/ogg"
+    assert normalize_audio_mime_type("audio/mp4") == "audio/m4a"
+    assert normalize_audio_mime_type(None) == "audio/ogg"
+    with pytest.raises(ValidationError, match="Unsupported audio MIME"):
+        normalize_audio_mime_type("image/png")
+
+    gemini_key_val = "synthetic-gemini-value-for-tests"
+    cfg = GeminiTranscribeConfig(
+        api_key=gemini_key_val,
+        base_url="https://gemini.synthetic.local",
+    )
+    assert gemini_key_val not in repr(cfg)
+
+    seen_requests: list[tuple[str, str | None, dict[str, Any]]] = []
+
+    def _gemini_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_requests.append((request.url.path, request.headers.get("x-goog-api-key"), body))
+        if body["input"][0]["mime_type"] == "audio/wav":
+            return httpx.Response(500, json={"error": "upstream_down"})
+        return httpx.Response(
+            200,
+            json={
+                "id": "interactions/synth_1",
+                "status": "completed",
+                "steps": [
+                    {
+                        "id": "step_001",
+                        "type": "model_output",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": "Prepara el cobro CoDi de Ana por 350 pesos.",
+                            }
+                        ],
+                    }
+                ],
+            },
+        )
+
+    transcriber = GeminiAudioTranscriber(cfg, transport=httpx.MockTransport(_gemini_handler))
+    out = transcriber.transcribe(audio_bytes=b"OggS-fake-opus", mime_type="audio/ogg; codecs=opus")
+    assert out == "Prepara el cobro CoDi de Ana por 350 pesos."
+    assert len(seen_requests) == 1
+    path, hdr_key, req_json = seen_requests[0]
+    assert path == "/v1beta/interactions"
+    assert hdr_key == gemini_key_val
+    assert req_json["model"] == "gemini-transcribe-1"
+    assert req_json["store"] is False
+    assert req_json["input"][0]["type"] == "audio"
+    assert req_json["input"][0]["mime_type"] == "audio/ogg"
+    t_cfg = req_json["generation_config"]["transcription_config"]
+    assert t_cfg["mode"] == "smart"
+    assert t_cfg["language_codes"] == ["es-419"]
+    assert "CoDi" in t_cfg["custom_vocabulary"]
+
+    # Error handling: HTTP 500, empty bytes, oversized audio, unsupported MIME
+    assert transcriber.transcribe(audio_bytes=b"RIFF", mime_type="audio/wav") is None
+    assert transcriber.transcribe(audio_bytes=b"", mime_type="audio/ogg") is None
+    assert (
+        transcriber.transcribe(
+            audio_bytes=b"x" * (MAX_TRANSCRIBE_AUDIO_BYTES + 1),
+            mime_type="audio/ogg",
+        )
+        is None
+    )
+    assert transcriber.transcribe(audio_bytes=b"png", mime_type="image/png") is None
+
+    # Extraction handles output_text, steps, and outputs response variants
+    assert extract_interaction_text({"output_text": "Hola"}) == "Hola"
+    assert extract_interaction_text({"outputs": [{"type": "text", "text": "Listo"}]}) == "Listo"
+    assert extract_interaction_text({"status": "completed"}) is None
+
+
+def test_whatsapp_voice_note_e2e_transcription_pii_guard_ssrf_and_kitchen_isolation(
+    dsn: str,
+) -> None:
+    from tavi.whatsapp.transcribe import GeminiAudioTranscriber, GeminiTranscribeConfig
+
+    def _build_audio_webhook(*, wamid: str, sender: str, media_id: str) -> bytes:
+        payload: dict[str, Any] = {
+            "object": "whatsapp_business_account",
+            "entry": [
+                {
+                    "id": "waba_123",
+                    "changes": [
+                        {
+                            "field": "messages",
+                            "value": {
+                                "messaging_product": "whatsapp",
+                                "metadata": {"phone_number_id": _TEST_PHONE_NUMBER_ID},
+                                "messages": [
+                                    {
+                                        "id": wamid,
+                                        "from": sender,
+                                        "timestamp": "1765300010",
+                                        "type": "audio",
+                                        "audio": {
+                                            "id": media_id,
+                                            "mime_type": "audio/ogg; codecs=opus",
+                                            "voice": True,
+                                        },
+                                    }
+                                ],
+                            },
+                        }
+                    ],
+                }
+            ],
+        }
+        return json.dumps(payload, separators=(",", ":")).encode("utf-8")
+
+    sent: list[dict[str, Any]] = []
+    evil_hits: list[str] = []
+    gemini_calls = 0
+    next_transcript: list[str | None] = []
+
+    def _wa_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "evil.example":
+            evil_hits.append(str(request.url))
+            return httpx.Response(200, content=b"stolen")
+        if request.method == "GET" and request.url.path.endswith("/media_ssrf"):
+            return httpx.Response(
+                200,
+                json={"url": "https://evil.example/steal", "mime_type": "audio/ogg; codecs=opus"},
+            )
+        if request.method == "GET" and request.url.path.startswith("/v27.0/media_"):
+            mid = request.url.path.rsplit("/", 1)[-1]
+            return httpx.Response(
+                200,
+                json={
+                    "url": f"https://lookaside.fbsbx.com/whatsapp_business/attachments/?mid={mid}",
+                    "mime_type": "audio/ogg; codecs=opus",
+                    "file_size": 128,
+                },
+            )
+        if request.method == "GET" and request.url.host == "lookaside.fbsbx.com":
+            assert request.headers.get("authorization") == f"Bearer {_TEST_ACCESS_VALUE}"
+            return httpx.Response(
+                200,
+                content=b"OggS-voice-bytes",
+                headers={"content-type": "audio/ogg; codecs=opus"},
+            )
+        parsed = json.loads(request.content.decode("utf-8"))
+        if parsed.get("status") != "read":
+            sent.append(parsed)
+        return httpx.Response(200, json={"messages": [{"id": f"wamid.v.{len(sent)}"}]})
+
+    def _gemini_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal gemini_calls
+        gemini_calls += 1
+        text = next_transcript.pop(0) if next_transcript else None
+        if text is None:
+            return httpx.Response(503, json={"error": "temporary_unavailable"})
+        return httpx.Response(200, json={"output_text": text})
+
+    cfg = WhatsAppCloudConfig(
+        phone_number_id=_TEST_PHONE_NUMBER_ID,
+        access_token=_TEST_ACCESS_VALUE,
+        app_secret=_TEST_APP_KEY,
+        verify_token=_TEST_VERIFY_VALUE,
+        base_url="https://graph.synthetic.local",
+    )
+    wa_client = WhatsAppCloudClient(cfg, transport=httpx.MockTransport(_wa_handler))
+    transcriber = GeminiAudioTranscriber(
+        GeminiTranscribeConfig(api_key="synth-gemini", base_url="https://gemini.synthetic.local"),
+        transport=httpx.MockTransport(_gemini_handler),
+    )
+
+    # 1. SSRF guard: untrusted download host is blocked before sending Bearer token
+    assert wa_client.download_media(media_id="media_ssrf") is None
+    assert evil_hits == []
+
+    # 2. Unlinked sender when self_serve_beta=False NEVER spends Gemini quota
+    identity = IdentityService(dsn)
+    orders = OrderService(dsn, identity)
+    strict_service = WhatsAppChannelService(
+        dsn,
+        config=cfg,
+        orders=orders,
+        client=wa_client,
+        public_base_url="https://tavi-demo.onrender.com",
+        chat_agent=DeterministicChatAgent(orders),
+        transcriber=transcriber,
+        enable_self_serve_beta=False,
+    )
+    raw_unlinked = _build_audio_webhook(
+        wamid="wamid.v.unlinked", sender="5215500099999", media_id="media_unlinked"
+    )
+    strict_service.handle_webhook(
+        raw_body=raw_unlinked, signature_header=_sign_meta_payload(raw_unlinked)
+    )
+    assert gemini_calls == 0
+
+    # 3. Early Beta owner voice note -> creates order + prepares CoDi without auto-approval
+    beta_service = WhatsAppChannelService(
+        dsn,
+        config=cfg,
+        orders=orders,
+        client=wa_client,
+        public_base_url="https://tavi-demo.onrender.com",
+        chat_agent=DeterministicChatAgent(orders),
+        transcriber=transcriber,
+        enable_self_serve_beta=True,
+        issue_beta_handoff=lambda sid, pid: identity.issue_beta_handoff_code(
+            shop_id=sid, person_id=pid
+        ),
+    )
+    owner_phone = "5215577776666"
+    next_transcript.append("Anota un pastel de fresa de 800 con 400 de anticipo para Sofía")
+    raw_v1 = _build_audio_webhook(wamid="wamid.v.1", sender=owner_phone, media_id="media_1")
+    beta_service.handle_webhook(raw_body=raw_v1, signature_header=_sign_meta_payload(raw_v1))
+    assert any("Escuché" in str(m.get("text", {}).get("body", "")) for m in sent)
+    assert "C19" in str(sent[-1]["text"]["body"])
+
+    next_transcript.append("Prepara el cobro CoDi de Ana")
+    raw_v2 = _build_audio_webhook(wamid="wamid.v.2", sender=owner_phone, media_id="media_2")
+    beta_service.handle_webhook(raw_body=raw_v2, signature_header=_sign_meta_payload(raw_v2))
+    assert "https://tavi-demo.onrender.com/beta/enter?" in str(sent[-1]["text"]["body"])
+    assert "next=%2Fapprove%2Freq_" in str(sent[-1]["text"]["body"])
+
+    # 4. Dictated CLABE in voice note is blocked by PII guard and NEVER echoed back
+    sent_before_pii = len(sent)
+    next_transcript.append("Mi CLABE es 012180001234567899 para activar CoDi")
+    raw_v3 = _build_audio_webhook(wamid="wamid.v.3", sender=owner_phone, media_id="media_3")
+    beta_service.handle_webhook(raw_body=raw_v3, signature_header=_sign_meta_payload(raw_v3))
+    pii_msgs = " ".join(str(m.get("text", {}).get("body", "")) for m in sent[sent_before_pii:])
+    assert "012180001234567899" not in pii_msgs
+    assert "/onboarding-codi" in pii_msgs or "onboarding-codi" in pii_msgs
+
+    # 5. Kitchen helper voice note CANNOT prepare charges or invoke owner chat_agent
+    owner_actor = beta_service._resolve_linked_actor(owner_phone)
+    assert owner_actor is not None
+    helper_id = owner_actor.person_id.replace("-owner-", "-helper-")
+    helper_grant_id, _ = identity.grant_client(
+        shop_id=owner_actor.shop_id,
+        person_id=helper_id,
+        client_name="beta-helper-voice",
+        scopes=["orders:read"],
+    )
+    helper_phone = "5215577775555"
+    beta_service.link_phone(
+        actor=owner_actor,
+        person_id=helper_id,
+        client_grant_id=helper_grant_id,
+        wa_id=helper_phone,
+    )
+    next_transcript.append("cobrar A17")
+    raw_vk = _build_audio_webhook(wamid="wamid.v.kit", sender=helper_phone, media_id="media_k")
+    beta_service.handle_webhook(raw_body=raw_vk, signature_header=_sign_meta_payload(raw_vk))
+    assert "no tiene permiso" in str(sent[-1]["text"]["body"]).lower()
+
+    # 6. Gemini 503 failure -> graceful Spanish fallback without crashing webhook
+    next_transcript.append(None)
+    raw_v_err = _build_audio_webhook(wamid="wamid.v.err", sender=owner_phone, media_id="media_err")
+    beta_service.handle_webhook(raw_body=raw_v_err, signature_header=_sign_meta_payload(raw_v_err))
+    assert "No pude transcribir tu nota de voz" in str(sent[-1]["text"]["body"])
+
+    with open_connection(dsn) as conn:
+        approvals = conn.execute("SELECT COUNT(*) AS n FROM approvals").fetchone()
+        attempts = conn.execute("SELECT COUNT(*) AS n FROM issuance_attempts").fetchone()
+    assert approvals is not None
+    assert int(approvals["n"]) == 0
+    assert attempts is not None
+    assert int(attempts["n"]) == 0
+
+
+def test_whatsapp_per_sender_rate_limiter_protects_live_mode_quotas(dsn: str) -> None:
+    from tavi.whatsapp.transcribe import GeminiAudioTranscriber, GeminiTranscribeConfig
+
+    sent: list[dict[str, Any]] = []
+    gemini_calls = 0
+
+    def _wa_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.startswith("/v27.0/media_"):
+            return httpx.Response(
+                200,
+                json={
+                    "url": "https://lookaside.fbsbx.com/whatsapp_business/attachments/?mid=rl",
+                    "mime_type": "audio/ogg; codecs=opus",
+                    "file_size": 64,
+                },
+            )
+        if request.method == "GET" and request.url.host == "lookaside.fbsbx.com":
+            return httpx.Response(200, content=b"OggS-rl")
+        parsed = json.loads(request.content.decode("utf-8"))
+        if parsed.get("status") != "read":
+            sent.append(parsed)
+        return httpx.Response(200, json={"messages": [{"id": f"wamid.rl.{len(sent)}"}]})
+
+    def _gemini_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal gemini_calls
+        gemini_calls += 1
+        return httpx.Response(200, json={"output_text": "Hola"})
+
+    cfg = WhatsAppCloudConfig(
+        phone_number_id=_TEST_PHONE_NUMBER_ID,
+        access_token=_TEST_ACCESS_VALUE,
+        app_secret=_TEST_APP_KEY,
+        verify_token=_TEST_VERIFY_VALUE,
+        base_url="https://graph.synthetic.local",
+    )
+    identity = IdentityService(dsn)
+    orders = OrderService(dsn, identity)
+    service = WhatsAppChannelService(
+        dsn,
+        config=cfg,
+        orders=orders,
+        client=WhatsAppCloudClient(cfg, transport=httpx.MockTransport(_wa_handler)),
+        public_base_url="https://tavi-demo.onrender.com",
+        chat_agent=DeterministicChatAgent(orders),
+        transcriber=GeminiAudioTranscriber(
+            GeminiTranscribeConfig(api_key="synth-rl", base_url="https://gemini.synthetic.local"),
+            transport=httpx.MockTransport(_gemini_handler),
+        ),
+        enable_self_serve_beta=True,
+        rate_limit_window_seconds=600.0,
+        max_messages_per_window=3,
+        max_voice_notes_per_window=1,
+    )
+
+    def _audio_payload(wamid: str, sender: str, media_id: str) -> bytes:
+        return json.dumps(
+            {
+                "object": "whatsapp_business_account",
+                "entry": [
+                    {
+                        "id": "waba_123",
+                        "changes": [
+                            {
+                                "field": "messages",
+                                "value": {
+                                    "messaging_product": "whatsapp",
+                                    "metadata": {"phone_number_id": _TEST_PHONE_NUMBER_ID},
+                                    "messages": [
+                                        {
+                                            "id": wamid,
+                                            "from": sender,
+                                            "timestamp": "1765300050",
+                                            "type": "audio",
+                                            "audio": {
+                                                "id": media_id,
+                                                "mime_type": "audio/ogg; codecs=opus",
+                                            },
+                                        }
+                                    ],
+                                },
+                            }
+                        ],
+                    }
+                ],
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+
+    spammer = "5215588881111"
+    other_judge = "5215588882222"
+
+    # 1st voice note allowed (1 Gemini call)
+    raw1 = _audio_payload("wamid.rl.1", spammer, "media_1")
+    service.handle_webhook(raw_body=raw1, signature_header=_sign_meta_payload(raw1))
+    assert gemini_calls == 1
+
+    # 2nd voice note hits voice cap -> single polite notice, 0 extra Gemini calls
+    raw2 = _audio_payload("wamid.rl.2", spammer, "media_2")
+    service.handle_webhook(raw_body=raw2, signature_header=_sign_meta_payload(raw2))
+    assert gemini_calls == 1
+    assert "límite temporal" in str(sent[-1]["text"]["body"]).lower()
+
+    # Subsequent text flood beyond cap -> silently dropped after 1 notice (no reply amplification)
+    for idx in (3, 4, 5, 6):
+        raw_t = _build_text_webhook(wamid=f"wamid.rl.{idx}", sender=spammer, body="pendientes")
+        service.handle_webhook(raw_body=raw_t, signature_header=_sign_meta_payload(raw_t))
+    sent_after_flood = len(sent)
+    raw7 = _build_text_webhook(wamid="wamid.rl.7", sender=spammer, body="pendientes")
+    service.handle_webhook(raw_body=raw7, signature_header=_sign_meta_payload(raw7))
+    assert len(sent) == sent_after_flood
+
+    # Another judge on a different phone is completely unaffected
+    raw_ok = _build_text_webhook(wamid="wamid.rl.other", sender=other_judge, body="Hola")
+    service.handle_webhook(raw_body=raw_ok, signature_header=_sign_meta_payload(raw_ok))
+    assert sent[-1]["type"] == "interactive"

@@ -2409,3 +2409,81 @@ def test_openrouter_multi_order_creation_in_single_turn_and_idempotent_dedup(dsn
     assert aliases == {"Majo", "Sofi"}
     assert "Majo" in str(reply["text"])
     assert "Sofi" in str(reply["text"])
+
+
+def test_mcp_create_order_auto_reference_idempotency_and_chat_dispute_status(dsn: str) -> None:
+    """MCP create_order auto-assigns references idempotently & chat clarifies review_status."""
+    from tavi.chat.deterministic import format_chat_order
+    from tavi.domain.errors import ForbiddenError, IdempotencyConflictError
+    from tavi.mcp.server import TaviMcpServer
+    from tavi.runtime.demo_seed import seed_synthetic_demo
+    from tests.contracts._schemas import OWNER_ORDER_ALLOWED_FIELDS
+
+    seeded = seed_synthetic_demo(dsn)
+    identity = IdentityService(dsn)
+    orders_svc = OrderService(dsn, identity)
+    mcp = TaviMcpServer(identity, orders_svc)
+
+    owner_token = str(seeded["owner_mcp_token"])
+    kitchen_token = str(seeded["kitchen_mcp_token"])
+
+    # 1. Omitting reference auto-assigns C19 and preserves frozen OWNER_ORDER_ALLOWED_FIELDS
+    first = mcp.create_order(
+        client_token=owner_token,
+        idempotency_key="mcp-auto-ref-1",
+        product="Arreglo floral premium",
+        total_cents=95000,
+        deposit_cents=47500,
+        customer_alias="Valeria",
+    )
+    assert first["reference"] == "C19"
+    assert set(first.keys()) <= OWNER_ORDER_ALLOWED_FIELDS
+
+    # 2. Idempotent retry with same key & same payload returns exact same order C19
+    replayed = mcp.create_order(
+        client_token=owner_token,
+        idempotency_key="mcp-auto-ref-1",
+        product="Arreglo floral premium",
+        total_cents=95000,
+        deposit_cents=47500,
+        customer_alias="Valeria",
+    )
+    assert replayed["order_id"] == first["order_id"]
+    assert replayed["reference"] == "C19"
+
+    # 3. Same key with differing payload raises IdempotencyConflictError (409)
+    with pytest.raises(IdempotencyConflictError):
+        mcp.create_order(
+            client_token=owner_token,
+            idempotency_key="mcp-auto-ref-1",
+            product="Otro producto distinto",
+            total_cents=95000,
+            deposit_cents=47500,
+            customer_alias="Valeria",
+        )
+
+    # 4. Second distinct order auto-assigns C20
+    second = mcp.create_order(
+        client_token=owner_token,
+        idempotency_key="mcp-auto-ref-2",
+        product="Sesión fisioterapia",
+        total_cents=85000,
+        deposit_cents=30000,
+        customer_alias="Laura",
+    )
+    assert second["reference"] == "C20"
+
+    # 5. Kitchen role remains strictly forbidden even when reference is omitted
+    with pytest.raises(ForbiddenError):
+        mcp.create_order(
+            client_token=kitchen_token,
+            idempotency_key="mcp-auto-ref-kitchen",
+            product="Intento no autorizado",
+            total_cents=10000,
+            deposit_cents=5000,
+        )
+
+    # 6. Chat projection clarifies payment_dispute_status alongside review_status
+    chat_view = format_chat_order(first)
+    assert chat_view["review_status"] == "none"
+    assert chat_view["payment_dispute_status"] == "none"

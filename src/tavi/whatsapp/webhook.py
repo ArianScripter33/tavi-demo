@@ -20,6 +20,8 @@ class InboundWhatsAppMessage:
     message_type: str
     text: str
     interactive_id: str | None = None
+    media_id: str | None = None
+    media_mime_type: str | None = None
 
 
 def normalize_wa_id(raw_phone: str) -> str:
@@ -112,6 +114,8 @@ def parse_webhook_payload(payload: object) -> list[InboundWhatsAppMessage]:
                 msg_type = str(item.get("type") or "unknown").strip()
                 text = ""
                 interactive_id: str | None = None
+                media_id: str | None = None
+                media_mime_type: str | None = None
 
                 if msg_type == "text":
                     text_obj = item.get("text")
@@ -131,6 +135,11 @@ def parse_webhook_payload(payload: object) -> list[InboundWhatsAppMessage]:
                             raw_id = str(chosen.get("id") or "").strip()
                             interactive_id = raw_id or None
                             text = str(chosen.get("title") or "").strip()
+                elif msg_type in {"audio", "voice"}:
+                    media_obj = item.get(msg_type) or item.get("audio")
+                    if isinstance(media_obj, dict):
+                        media_id = str(media_obj.get("id") or "").strip() or None
+                        media_mime_type = str(media_obj.get("mime_type") or "").strip() or None
 
                 messages.append(
                     InboundWhatsAppMessage(
@@ -140,6 +149,8 @@ def parse_webhook_payload(payload: object) -> list[InboundWhatsAppMessage]:
                         message_type=msg_type,
                         text=text,
                         interactive_id=interactive_id,
+                        media_id=media_id,
+                        media_mime_type=media_mime_type,
                     )
                 )
     return messages

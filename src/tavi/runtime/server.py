@@ -19,6 +19,7 @@ from tavi.runtime.settings import RuntimeSettings
 from tavi.web.app import create_app
 from tavi.whatsapp.client import WhatsAppCloudClient
 from tavi.whatsapp.service import WhatsAppChannelService
+from tavi.whatsapp.transcribe import GeminiAudioTranscriber
 
 
 def create_runtime_app(settings: RuntimeSettings | None = None) -> FastAPI:
@@ -26,6 +27,7 @@ def create_runtime_app(settings: RuntimeSettings | None = None) -> FastAPI:
     pey_cfg = cfg.to_pey_config()
     or_cfg = cfg.to_openrouter_config()
     wa_cfg = cfg.to_whatsapp_config()
+    gemini_cfg = cfg.to_gemini_transcribe_config()
     if cfg.enable_demo_login and pey_cfg is not None:
         raise ValidationError("TAVI_ENABLE_DEMO_LOGIN cannot be enabled with live Pey credentials")
     if cfg.enable_whatsapp_self_serve_beta and pey_cfg is not None:
@@ -54,6 +56,7 @@ def create_runtime_app(settings: RuntimeSettings | None = None) -> FastAPI:
 
     whatsapp_service: WhatsAppChannelService | None = None
     if wa_cfg is not None:
+        transcriber = GeminiAudioTranscriber(gemini_cfg) if gemini_cfg is not None else None
         whatsapp_service = WhatsAppChannelService(
             cfg.database_url,
             config=wa_cfg,
@@ -61,6 +64,7 @@ def create_runtime_app(settings: RuntimeSettings | None = None) -> FastAPI:
             client=WhatsAppCloudClient(wa_cfg),
             public_base_url=cfg.public_base_url,
             chat_agent=chat_agent,
+            transcriber=transcriber,
             enable_self_serve_beta=cfg.enable_whatsapp_self_serve_beta,
             issue_beta_handoff=(
                 (

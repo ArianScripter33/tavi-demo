@@ -18,15 +18,15 @@ def build_mcp_protocol_server(gateway: TaviMcpServer) -> MCPServer:
     def create_order(
         client_token: str,
         idempotency_key: str,
-        reference: str,
         product: str,
         total_cents: int,
         deposit_cents: int,
+        reference: str = "",
         customer_alias: str = "",
         delivery_date: str | None = None,
         order_id: str | None = None,
     ) -> dict[str, Any]:
-        """Create an order with integer cent amounts and idempotency key."""
+        """Create an order with integer cent amounts, idempotency key, and optional auto folio."""
         return gateway.create_order(
             client_token=client_token,
             idempotency_key=idempotency_key,
@@ -60,7 +60,11 @@ def build_mcp_protocol_server(gateway: TaviMcpServer) -> MCPServer:
 
     @server.tool()
     def get_payment_status(client_token: str, order_id: str) -> dict[str, Any]:
-        """Read the audited payment and preparation status of one authorized order."""
+        """Read the audited payment and preparation status of one authorized order.
+
+        Note: review_status represents payment reconciliation dispute status only
+        ('none' means no duplicate or ambiguous payment dispute, not a service inspection).
+        """
         return gateway.get_payment_status(client_token=client_token, order_id=order_id)
 
     @server.tool()
@@ -70,7 +74,11 @@ def build_mcp_protocol_server(gateway: TaviMcpServer) -> MCPServer:
         limit: int = 50,
         offset: int = 0,
     ) -> list[dict[str, Any]]:
-        """List authorized orders for the caller's shop, role, and assignments."""
+        """List authorized orders for the caller's shop, role, and assignments.
+
+        Note: review_status represents payment reconciliation dispute status only
+        ('none' means no duplicate or ambiguous payment dispute, not a service inspection).
+        """
         return gateway.list_orders(
             client_token=client_token,
             delivery_date=delivery_date,

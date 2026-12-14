@@ -29,13 +29,15 @@ from tavi.domain.models import (
     ActorContext,
     IssuanceCompletedNotice,
     PaymentAppliedNotice,
+    RequestPurpose,
     Role,
 )
 from tavi.domain.money import cents_to_mxn_decimal, mxn_decimal_to_cents
 from tavi.domain.ports import ChatAgentPort, OrderPort
 from tavi.domain.projections import to_public_example_orders
-from tavi.whatsapp.client import ReplyButton, WhatsAppCloudClient
+from tavi.whatsapp.client import ListRow, ListSection, ReplyButton, WhatsAppCloudClient
 from tavi.whatsapp.config import WhatsAppCloudConfig
+from tavi.whatsapp.transcribe import AudioTranscriberPort
 from tavi.whatsapp.webhook import (
     InboundWhatsAppMessage,
     hash_wa_id,
@@ -49,6 +51,48 @@ _UNLINKED_BUTTONS: list[ReplyButton] = [
     ReplyButton(id="wa_connect_mcp", title="Conectar agentes"),
     ReplyButton(id="wa_start_web", title="Vincular negocio"),
 ]
+_BETA_WELCOME_BUTTONS: list[ReplyButton] = [
+    ReplyButton(id="wa_charge_a17", title="Cobrar A17 (Ana)"),
+    ReplyButton(id="wa_list_orders", title="Ver pedidos"),
+    ReplyButton(id="wa_connect_mcp", title="Conectar agentes"),
+]
+_BETA_GREETING_RE = re.compile(
+    r"^(?:hola|hi|hey|buen(?:os|as)\s+(?:d[ií]as|tardes|noches)|empezar|inicio|probar)"
+    r"(?:[\s,!?.¡¿]+(?:quiero\s+probar\s+tavi|tavi|en\s+whatsapp|con\s+mi\s+negocio|"
+    r"early\s+beta|demo))*[\s!?.¡¿]*$",
+    flags=re.IGNORECASE,
+)
+_WRAPPED_URL_RE = re.compile(r"([*`_])(https?://[^\s<>()*`]+?)\1(?=$|[\s.,;:!?])")
+_BARE_URL_RE = re.compile(r"https?://[^\s<>()]+")
+_MD_HEADING_RE = re.compile(r"^[ \t]{0,3}#{1,6}[ \t]+(.+?)[ \t]*#*$", flags=re.MULTILINE)
+_MD_BOLD_STAR_RE = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*")
+_MD_BOLD_UNDER_RE = re.compile(r"__(?=\S)(.+?)(?<=\S)__")
+_MD_BULLET_STAR_RE = re.compile(r"^[ \t]*\*[ \t]+", flags=re.MULTILINE)
+_MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
+
+
+def normalize_whatsapp_markdown(text: str) -> str:
+    """Convert common Markdown artifacts to native WhatsApp formatting without altering URLs."""
+    if not text:
+        return ""
+    unwrapped = _WRAPPED_URL_RE.sub(r"\2", text)
+    saved_urls: list[str] = []
+
+    def _stash_url(match: re.Match[str]) -> str:
+        idx = len(saved_urls)
+        saved_urls.append(match.group(0))
+        return f"\x00URL{idx}\x00"
+
+    cleaned = _BARE_URL_RE.sub(_stash_url, unwrapped)
+    cleaned = _MD_HEADING_RE.sub(r"*\1*", cleaned)
+    cleaned = _MD_BOLD_STAR_RE.sub(r"*\1*", cleaned)
+    cleaned = _MD_BOLD_UNDER_RE.sub(r"*\1*", cleaned)
+    cleaned = _MD_BULLET_STAR_RE.sub("- ", cleaned)
+    cleaned = _MULTI_NEWLINE_RE.sub("\n\n", cleaned)
+    for idx, url in enumerate(saved_urls):
+        cleaned = cleaned.replace(f"\x00URL{idx}\x00", url)
+    return cleaned.strip()
+
 
 _INLINE_APPROVE_PATH_RE = re.compile(r"\*?/approve/req_[A-Za-z0-9_-]+\*?")
 _MCP_CONNECT_EXACT: frozenset[str] = frozenset(
@@ -197,8 +241,12 @@ class WhatsAppChannelService:
         client: WhatsAppCloudClient,
         public_base_url: str = "http://127.0.0.1:8000",
         chat_agent: ChatAgentPort | None = None,
+        transcriber: AudioTranscriberPort | None = None,
         enable_self_serve_beta: bool = False,
         issue_beta_handoff: Callable[[str, str], str] | None = None,
+        rate_limit_window_seconds: float = 600.0,
+        max_messages_per_window: int = 25,
+        max_voice_notes_per_window: int = 8,
     ) -> None:
         self._dsn = dsn
         self._config = config
@@ -206,6 +254,7 @@ class WhatsAppChannelService:
         self._client = client
         self._public_base_url = public_base_url.rstrip("/")
         self._chat_agent = chat_agent
+        self._transcriber = transcriber
         self._enable_self_serve_beta = enable_self_serve_beta
         self._issue_beta_handoff = issue_beta_handoff
         # In-memory 24h customer-service-window reply targets (zero raw phones in PostgreSQL).
@@ -213,6 +262,13 @@ class WhatsAppChannelService:
         self._recent_helper_wa_ids: dict[tuple[str, str], tuple[str, float]] = {}
         self._notify_ttl_seconds = 24 * 3600.0
         self._max_cached_targets = 2048
+        # Per-sender sliding-window rate limiter keyed strictly by wa_id SHA-256 hash.
+        self._rate_limit_window_seconds = rate_limit_window_seconds
+        self._max_messages_per_window = max_messages_per_window
+        self._max_voice_notes_per_window = max_voice_notes_per_window
+        self._sender_msg_timestamps: dict[str, list[float]] = {}
+        self._sender_voice_timestamps: dict[str, list[float]] = {}
+        self._sender_rate_warned_until: dict[str, float] = {}
 
     def _build_owner_web_url(self, actor: ActorContext, path: str) -> str:
         """Build a 1-tap isolated handoff link for self-serve beta-* shops or a direct URL."""
@@ -389,7 +445,7 @@ class WhatsAppChannelService:
         cutoff = now - self._notify_ttl_seconds
         delivered = False
         owner_wa_id: str | None = None
-        owner_person_id: str | None = None
+        owner_actor_resolved: ActorContext | None = None
         cached_owner = self._recent_owner_wa_ids.get(notice.shop_id)
         if cached_owner is not None:
             cand_owner_wa, recorded_at = cached_owner
@@ -403,11 +459,11 @@ class WhatsAppChannelService:
                     and owner_actor.role == "owner"
                 ):
                     owner_wa_id = cand_owner_wa
-                    owner_person_id = owner_actor.person_id
+                    owner_actor_resolved = owner_actor
                 else:
                     self._recent_owner_wa_ids.pop(notice.shop_id, None)
 
-        if owner_wa_id:
+        if owner_wa_id and owner_actor_resolved is not None:
             paid_mxn = cents_to_mxn_decimal(notice.amount_cents)
             remaining_cents = max(0, notice.total_cents - notice.deposit_applied_cents)
             remaining_mxn = cents_to_mxn_decimal(remaining_cents)
@@ -417,19 +473,20 @@ class WhatsAppChannelService:
                 if remaining_cents == 0
                 else f"Saldo restante contra entrega: MXN {remaining_mxn}."
             )
+            kitchen_url = self._build_owner_web_url(owner_actor_resolved, "/cocina")
             body = (
                 "Abono CoDi verificado por Pey\n"
                 f"• Pedido: {notice.reference}{alias_part} — {notice.product}\n"
                 f"• Recibido: MXN {paid_mxn}\n"
                 f"• Estado: Listo para preparar. {balance_line}\n\n"
-                f"Tu equipo ya lo ve liberado en {self._public_base_url}/cocina. "
+                f"Tu equipo ya lo ve liberado en {kitchen_url}. "
                 "Los demás pedidos del mismo monto siguen pendientes hasta recibir su propio abono."
             )
             result = self._client.send_text(to_wa_id=owner_wa_id, body=body)
-            if result.ok and owner_person_id:
+            if result.ok:
                 self._save_session_turn(
                     shop_id=notice.shop_id,
-                    session_hash=_person_session_key(owner_person_id),
+                    session_hash=_person_session_key(owner_actor_resolved.person_id),
                     user_msg=f"[Aviso automático Pey] Abono confirmado para {notice.reference}",
                     assistant_msg=body,
                 )
@@ -773,6 +830,21 @@ class WhatsAppChannelService:
                     (shop_id,),
                 )
 
+    def _transcribe_voice_note(self, msg: InboundWhatsAppMessage) -> str | None:
+        if self._transcriber is None or not msg.media_id:
+            return None
+        downloaded = self._client.download_media(media_id=msg.media_id)
+        if downloaded is None:
+            return None
+        mime_type = downloaded.mime_type or msg.media_mime_type
+        transcript = self._transcriber.transcribe(
+            audio_bytes=downloaded.content,
+            mime_type=mime_type,
+        )
+        if transcript is None or not transcript.strip():
+            return None
+        return transcript.strip()
+
     def _handle_non_text_media(self, msg: InboundWhatsAppMessage) -> bool:
         if msg.message_type in {"audio", "voice"}:
             self._client.send_text(
@@ -795,6 +867,59 @@ class WhatsAppChannelService:
             )
             return True
         return False
+
+    def _allow_inbound_rate(self, msg: InboundWhatsAppMessage) -> bool:
+        """Enforce bounded per-sender rate limits in memory (keyed by wa_id SHA-256 hash)."""
+        if self._max_messages_per_window <= 0:
+            return True
+        now = time.monotonic()
+        cutoff = now - self._rate_limit_window_seconds
+        sender_key = hash_wa_id(msg.from_wa_id)
+
+        if len(self._sender_msg_timestamps) >= self._max_cached_targets:
+            self._sender_msg_timestamps = {
+                k: [t for t in ts if t >= cutoff]
+                for k, ts in self._sender_msg_timestamps.items()
+                if ts and ts[-1] >= cutoff
+            }
+            self._sender_voice_timestamps = {
+                k: [t for t in ts if t >= cutoff]
+                for k, ts in self._sender_voice_timestamps.items()
+                if ts and ts[-1] >= cutoff
+            }
+            self._sender_rate_warned_until = {
+                k: until for k, until in self._sender_rate_warned_until.items() if until > now
+            }
+
+        msg_ts = [t for t in self._sender_msg_timestamps.get(sender_key, []) if t >= cutoff]
+        is_voice = msg.message_type in {"audio", "voice"}
+        voice_ts = [t for t in self._sender_voice_timestamps.get(sender_key, []) if t >= cutoff]
+
+        over_msg = len(msg_ts) >= self._max_messages_per_window
+        over_voice = is_voice and len(voice_ts) >= self._max_voice_notes_per_window
+        if over_msg or over_voice:
+            if self._sender_rate_warned_until.get(sender_key, 0.0) <= now:
+                window_anchor = (
+                    voice_ts[0] if (over_voice and voice_ts) else (msg_ts[0] if msg_ts else now)
+                )
+                self._sender_rate_warned_until[sender_key] = (
+                    window_anchor + self._rate_limit_window_seconds
+                )
+                self._client.send_text(
+                    to_wa_id=msg.from_wa_id,
+                    body=(
+                        "Alcanzaste el límite temporal de mensajes en esta versión de "
+                        "evaluación. Espera unos minutos para continuar."
+                    ),
+                )
+            return False
+
+        msg_ts.append(now)
+        self._sender_msg_timestamps[sender_key] = msg_ts
+        if is_voice:
+            voice_ts.append(now)
+            self._sender_voice_timestamps[sender_key] = voice_ts
+        return True
 
     def _claim_inbound_wamid(self, msg: InboundWhatsAppMessage) -> bool:
         sender_hash = hash_wa_id(msg.from_wa_id)
@@ -900,6 +1025,9 @@ class WhatsAppChannelService:
             if not self._claim_inbound_wamid(msg):
                 duplicates += 1
                 continue
+            if not self._allow_inbound_rate(msg):
+                processed += 1
+                continue
             self._client.send_typing_indicator(message_id=msg.wamid)
             self._dispatch_message(msg)
             processed += 1
@@ -963,6 +1091,36 @@ class WhatsAppChannelService:
             if self._enable_self_serve_beta:
                 actor = self._provision_self_serve_beta_shop(msg.from_wa_id)
                 if actor is not None:
+                    self.register_owner_notify_target(
+                        shop_id=actor.shop_id,
+                        wa_id=msg.from_wa_id,
+                    )
+                    if msg.interactive_id is None and _BETA_GREETING_RE.fullmatch(msg.text.strip()):
+                        welcome_body = (
+                            "¡Bienvenido al Early Beta de TAVI! Creamos tu comercio aislado "
+                            "en PostgreSQL con 2 pedidos ejemplo de igual monto (*A17 · Ana* "
+                            "y *B18 · Luis*, anticipo *MXN 350.00*, sin dinero real).\n\n"
+                            "Prueba esto en 60 segundos:\n"
+                            "- Toca *Cobrar A17 (Ana)* para aprobar el QR en 1 toque y simular "
+                            "el abono verificado\n"
+                            "- Escribe natural: «Anota uñas de 450 con 150 de anticipo para "
+                            "Fer mañana»\n"
+                            "- Escribe «mi panel», «ver cocina» o toca *Conectar agentes* (MCP)"
+                        )
+                        self._client.send_reply_buttons(
+                            to_wa_id=msg.from_wa_id,
+                            header="TAVI · Early Beta",
+                            body=welcome_body,
+                            footer="Datos sintéticos · Cero dinero real",
+                            buttons=_BETA_WELCOME_BUTTONS,
+                        )
+                        self._save_session_turn(
+                            shop_id=actor.shop_id,
+                            session_hash=_person_session_key(actor.person_id),
+                            user_msg=msg.text.strip() or "Hola",
+                            assistant_msg=welcome_body,
+                        )
+                        return
                     self._client.send_text(
                         to_wa_id=msg.from_wa_id,
                         body=(
@@ -1041,6 +1199,37 @@ class WhatsAppChannelService:
                 person_id=actor.person_id,
                 wa_id=msg.from_wa_id,
             )
+        if (
+            msg.message_type in {"audio", "voice"}
+            and self._transcriber is not None
+            and msg.media_id
+        ):
+            transcript = self._transcribe_voice_note(msg)
+            if transcript is None:
+                self._client.send_text(
+                    to_wa_id=msg.from_wa_id,
+                    body=(
+                        "No pude transcribir tu nota de voz en este momento (audio muy largo o "
+                        "falla temporal). Intenta grabarla más corta o escríbeme tu pedido por "
+                        "texto."
+                    ),
+                )
+                return
+            if detect_sensitive_pii(transcript) is None:
+                safe_preview = redact_sensitive_pii(transcript)[:260]
+                self._client.send_text(
+                    to_wa_id=msg.from_wa_id,
+                    body=f"🎙️ _Escuché:_ «{safe_preview}»",
+                    preview_url=False,
+                )
+            msg = InboundWhatsAppMessage(
+                wamid=msg.wamid,
+                phone_number_id=msg.phone_number_id,
+                from_wa_id=msg.from_wa_id,
+                message_type="text",
+                text=transcript,
+                interactive_id=None,
+            )
         if self._handle_non_text_media(msg):
             return
         raw_text = msg.text.strip()
@@ -1098,6 +1287,43 @@ class WhatsAppChannelService:
             )
             return
 
+        if btn == "wa_charge_a17":
+            self._reply_prepare_payment_request(msg, actor, "A17", purpose="deposit")
+            return
+
+        if btn and btn.startswith("wa_prep_order:"):
+            self._reply_prepare_payment_request(msg, actor, btn.split(":", 1)[1], purpose="deposit")
+            return
+
+        if btn and btn.startswith("wa_prep_balance:"):
+            self._reply_prepare_payment_request(msg, actor, btn.split(":", 1)[1], purpose="balance")
+            return
+
+        if btn and btn.startswith("wa_status_order:"):
+            self._reply_order_status(msg.from_wa_id, actor, btn.split(":", 1)[1])
+            return
+
+        if actor.role == "owner" and lower in {"panel", "mi panel", "abrir panel", "ver panel"}:
+            panel_url = self._build_owner_web_url(actor, "/panel")
+            self._client.send_text(
+                to_wa_id=msg.from_wa_id,
+                body=f"Abre tu panel del negocio en 1 toque:\n{panel_url}",
+                preview_url=False,
+            )
+            return
+
+        if actor.role == "owner" and lower in {"cocina", "ver cocina", "mi cocina", "vista cocina"}:
+            kitchen_url = self._build_owner_web_url(actor, "/cocina")
+            self._client.send_text(
+                to_wa_id=msg.from_wa_id,
+                body=(
+                    "Abre Vista Cocina (solo muestra folio, producto y estado verificado):\n"
+                    f"{kitchen_url}"
+                ),
+                preview_url=False,
+            )
+            return
+
         if btn == "wa_list_orders" or lower in {
             "pendientes",
             "pedidos",
@@ -1106,6 +1332,20 @@ class WhatsAppChannelService:
             "empiezo",
         }:
             self._reply_order_list(msg.from_wa_id, actor)
+            return
+
+        if lower in {"cobrar", "preparar cobro", "cobrar pedido"}:
+            if actor.role != "owner":
+                self._client.send_text(
+                    to_wa_id=msg.from_wa_id,
+                    body="Tu rol no tiene permiso para preparar solicitudes de cobro.",
+                )
+                return
+            self._reply_owner_interactive_orders(
+                msg.from_wa_id,
+                actor,
+                heading="Elige el pedido para preparar su solicitud de cobro CoDi:",
+            )
             return
 
         if lower.startswith("pedido "):
@@ -1172,6 +1412,7 @@ class WhatsAppChannelService:
         if isinstance(card, dict) and isinstance(card.get("approve_url"), str) and text:
             text = _INLINE_APPROVE_PATH_RE.sub("el enlace seguro de abajo", text)
         if text:
+            text = normalize_whatsapp_markdown(text)
             lines.append(text)
 
         is_live_llm = (
@@ -1202,7 +1443,109 @@ class WhatsAppChannelService:
             assistant_msg=text or body,
         )
 
+    def _reply_owner_interactive_orders(
+        self,
+        to_wa_id: str,
+        actor: ActorContext,
+        *,
+        heading: str | None = None,
+    ) -> None:
+        items = self._orders.list_orders(actor=actor, limit=10, offset=0)
+        if not items:
+            self._client.send_text(
+                to_wa_id=to_wa_id,
+                body=(
+                    "No tienes pedidos registrados todavía. Escríbeme natural, por ejemplo:\n"
+                    "«Anota un pastel de fresa de 800 con 400 de anticipo para Sofía»."
+                ),
+            )
+            return
+
+        def _sort_key(item: dict[str, Any]) -> tuple[int, str]:
+            is_ready = bool(item.get("ready_to_prepare"))
+            rem = int(item.get("remaining_order_balance_cents", 0))
+            if not is_ready:
+                return (0, str(item["reference"]))
+            if rem > 0:
+                return (1, str(item["reference"]))
+            return (2, str(item["reference"]))
+
+        ordered = sorted(items, key=_sort_key)[:10]
+        rows: list[ListRow] = []
+        for item in ordered:
+            ref = str(item["reference"]).strip()
+            alias = str(item.get("customer_alias") or "").strip()
+            prod = str(item["product"]).strip()
+            is_ready = bool(item.get("ready_to_prepare"))
+            rem_cents = int(item.get("remaining_order_balance_cents", 0))
+            req_mxn = cents_to_mxn_decimal(int(item["deposit_cents"]))
+            rem_mxn = cents_to_mxn_decimal(rem_cents)
+            title = (f"{ref} · {alias}" if alias else ref)[:24]
+            if not is_ready:
+                row_id = f"wa_prep_order:{ref}"
+                desc = f"{prod} · Anticipo MXN {req_mxn}"[:72]
+            elif rem_cents > 0:
+                row_id = f"wa_prep_balance:{ref}"
+                desc = f"{prod} · Saldo MXN {rem_mxn}"[:72]
+            else:
+                row_id = f"wa_status_order:{ref}"
+                desc = f"{prod} · Liquidado ✅"[:72]
+            rows.append(ListRow(id=row_id, title=title, description=desc))
+
+        body_text = heading or (
+            "Selecciona un pedido para preparar su cobro CoDi "
+            "(tú siempre apruebas en tu teléfono) o ver su estado:"
+        )
+        self._client.send_interactive_list(
+            to_wa_id=to_wa_id,
+            header="TAVI · Pedidos",
+            body=body_text,
+            footer="Toca un pedido · Sin autoaprobación",
+            button_text="Elegir pedido",
+            sections=[ListSection(title="Pedidos activos", rows=rows)],
+        )
+
+    def _reply_order_status(self, to_wa_id: str, actor: ActorContext, ref_raw: str) -> None:
+        ref_target = ref_raw.strip().upper()
+        items = self._orders.list_orders(actor=actor, limit=100, offset=0)
+        matched = next(
+            (item for item in items if str(item["reference"]).strip().upper() == ref_target),
+            None,
+        )
+        if matched is None:
+            msg_body = (
+                "Solo puedo consultar los folios asignados a tu turno."
+                if actor.role == "kitchen"
+                else f"No encontré el pedido {ref_target} en tu negocio."
+            )
+            self._client.send_text(to_wa_id=to_wa_id, body=msg_body)
+            return
+
+        estado = "Listo para preparar" if matched["ready_to_prepare"] else "Esperando anticipo"
+        if actor.role == "kitchen":
+            self._client.send_text(
+                to_wa_id=to_wa_id,
+                body=f"• {matched['reference']} · {matched['product']} · {estado}",
+            )
+            return
+        alias = str(matched.get("customer_alias") or "").strip()
+        alias_part = f" · {alias}" if alias else ""
+        rem_cents = int(matched.get("remaining_order_balance_cents", 0))
+        rem_mxn = cents_to_mxn_decimal(rem_cents)
+        extra = "Liquidado al 100% ✅" if rem_cents == 0 else f"Saldo pendiente: MXN {rem_mxn}"
+        self._client.send_text(
+            to_wa_id=to_wa_id,
+            body=(
+                f"*{matched['reference']}{alias_part}* — {matched['product']}\n"
+                f"- Estado: {estado}\n"
+                f"- {extra}"
+            ),
+        )
+
     def _reply_order_list(self, to_wa_id: str, actor: ActorContext) -> None:
+        if actor.role == "owner":
+            self._reply_owner_interactive_orders(to_wa_id, actor)
+            return
         items = self._orders.list_orders(actor=actor, limit=20, offset=0)
         if not items:
             self._client.send_text(to_wa_id=to_wa_id, body="No hay pedidos visibles en tu sesión.")
@@ -1211,17 +1554,7 @@ class WhatsAppChannelService:
         lines: list[str] = ["Pedidos visibles en TAVI:"]
         for item in items:
             estado = "Listo para preparar" if item["ready_to_prepare"] else "Esperando anticipo"
-            if actor.role == "kitchen":
-                lines.append(f"• {item['reference']} · {item['product']} · {estado}")
-            else:
-                alias = str(item.get("customer_alias") or "").strip()
-                alias_part = f" · {alias}" if alias else ""
-                dep = cents_to_mxn_decimal(int(item["deposit_applied_cents"]))
-                req = cents_to_mxn_decimal(int(item["deposit_cents"]))
-                lines.append(
-                    f"• {item['reference']}{alias_part} · {item['product']} · "
-                    f"Anticipo MXN {dep}/{req} · {estado}"
-                )
+            lines.append(f"• {item['reference']} · {item['product']} · {estado}")
         self._client.send_text(to_wa_id=to_wa_id, body="\n".join(lines))
 
     def _reply_create_order(
@@ -1289,6 +1622,8 @@ class WhatsAppChannelService:
         msg: InboundWhatsAppMessage,
         actor: ActorContext,
         ref_raw: str,
+        *,
+        purpose: RequestPurpose = "deposit",
     ) -> None:
         if actor.role != "owner":
             self._client.send_text(
@@ -1323,6 +1658,7 @@ class WhatsAppChannelService:
                 order_id=str(matched["order_id"]),
                 order_revision=int(matched["revision"]),
                 idempotency_key=f"wa_req:{msg.wamid}",
+                purpose=purpose,
             )
         except AccountInactiveError:
             onb_url = self._build_owner_web_url(actor, "/onboarding-codi")
@@ -1344,8 +1680,10 @@ class WhatsAppChannelService:
 
         approve_url = self._build_owner_web_url(actor, f"/approve/{req['request_id']}")
         amount_mxn = cents_to_mxn_decimal(int(req["amount_cents"]))
+        kind_label = "saldo" if purpose == "balance" else "anticipo"
         reply_body = (
-            f"Solicitud preparada para {matched['reference']} por MXN {amount_mxn}.\n"
+            f"Solicitud de {kind_label} preparada para {matched['reference']} "
+            f"por MXN {amount_mxn}.\n"
             "TAVI nunca autoaprueba cobros desde el chat.\n"
             f"Confirma en tu teléfono para generar el QR o Push CoDi: {approve_url}\n"
             "Después podrás compartir el QR escaneable con tu cliente."

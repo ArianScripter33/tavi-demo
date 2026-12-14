@@ -58,6 +58,13 @@ TAVI_TAGLINE_SVG = (
     "</svg>"
 )
 
+ICON_WEB = (
+    "<svg viewBox='0 0 20 20' width='18' height='18' fill='none' stroke='currentColor' "
+    "stroke-width='1.5' aria-hidden='true'>"
+    "<circle cx='10' cy='10' r='8'/><ellipse cx='10' cy='10' rx='3.4' ry='8'/>"
+    "<path d='M2 10h16'/></svg>"
+)
+
 ICON_WHATSAPP = (
     "<svg viewBox='0 0 20 20' width='18' height='18' fill='none' stroke='currentColor' "
     "stroke-width='1.65' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'>"
@@ -253,7 +260,18 @@ input:focus-visible + label {
 .tavi-hero-intro .tavi-lead { margin-bottom: 16px; max-width: 37ch; }
 .tavi-hero-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 16px; }
 .tavi-hero-actions .tavi-btn { width: auto; }
-.tavi-hero-channel { display: inline-flex; align-items: center; gap: 6px; font-size: 0.9rem; }
+.tavi-hero-channels { display: flex; flex-wrap: wrap; gap: 0 16px; }
+@media (max-width: 420px) {
+  .tavi-hero-actions, .tavi-hero-channels { column-gap: 10px; }
+  .tavi-hero-actions .tavi-btn { padding-inline: 14px; }
+}
+.tavi-hero-channel {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  font-size: 0.9rem;
+}
 
 .tavi-card {
   background: var(--tavi-surface);

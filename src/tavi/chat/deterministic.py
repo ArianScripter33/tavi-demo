@@ -20,6 +20,7 @@ from tavi.domain.errors import (
 from tavi.domain.models import ActorContext, RequestPurpose
 from tavi.domain.money import cents_to_mxn_decimal, mxn_decimal_to_cents
 from tavi.domain.ports import OrderPort
+from tavi.domain.projections import next_order_reference
 
 _NUMBER_RE = re.compile(r"\b\d{1,7}(?:[.,]\d{1,2})?\b")
 _ALIAS_RE = re.compile(
@@ -90,6 +91,7 @@ def format_chat_order(order: dict[str, Any]) -> dict[str, Any]:
         "remaining_mxn": f"MXN {cents_to_mxn_decimal(int(order['remaining_order_balance_cents']))}",
         "ready_to_prepare": is_ready,
         "review_status": review,
+        "payment_dispute_status": review,
         "status_label": status_label,
     }
 
@@ -310,10 +312,7 @@ def created_order_turn(order: dict[str, Any], order_list: list[dict[str, Any]]) 
 
 
 def _next_reference(existing_refs: set[str], *, prefix: str = "C", start: int = 19) -> str:
-    idx = start
-    while f"{prefix}{idx}" in existing_refs:
-        idx += 1
-    return f"{prefix}{idx}"
+    return next_order_reference(existing_refs, prefix=prefix, start=start)
 
 
 def _extract_product_label(message: str) -> str:

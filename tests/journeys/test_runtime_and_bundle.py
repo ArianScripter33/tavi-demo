@@ -236,6 +236,7 @@ def test_runtime_discovery_agent_card_whatsapp_flag_and_mcp_streamable_http(dsn:
         assert m_json["non_custodial"] is True
         assert m_json["mcp_endpoint"] == "https://tavi.example.mx/mcp"
         assert set(m_json["tools"]) == MCP_ALLOWED_TOOLS
+        assert m_json["auth_model"] == "tool_arg_client_token_with_individual_revocation"
 
         ficha = client.get("/ficha")
         assert ficha.status_code == 200
@@ -255,7 +256,8 @@ def test_runtime_discovery_agent_card_whatsapp_flag_and_mcp_streamable_http(dsn:
         assert "Ejemplo ficticio" in landing.text
         assert "A17 · Ana" in landing.text
         assert "B18 · Luis" in landing.text
-        assert "Ver cómo funciona" in landing.text
+        assert "href='/demo?step=1'>Ver cómo funciona</a>" in landing.text
+        assert "Pruébalo en la web" in landing.text
         assert "wa.me" not in landing.text
 
         # Real MCP Streamable HTTP JSON-RPC handshake + tools/list + tools/call (list_orders).
@@ -319,6 +321,7 @@ def test_runtime_discovery_agent_card_whatsapp_flag_and_mcp_streamable_http(dsn:
         landing_wa = client_wa.get("/")
         assert landing_wa.status_code == 200
         assert "Empezar en WhatsApp" in landing_wa.text
+        assert "Pruébalo en la web" in landing_wa.text
         assert "https://wa.me/5215500000000" in landing_wa.text
 
 

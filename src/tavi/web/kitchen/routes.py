@@ -34,6 +34,7 @@ from tavi.web.ui import (
     CHAT_CSS_VERSION,
     CHAT_JS_VERSION,
     FAVICON_VERSION,
+    ICON_WEB,
     ICON_WHATSAPP,
     TAVI_LOGO_SVG,
     render_page,
@@ -41,6 +42,15 @@ from tavi.web.ui import (
 )
 
 _APPROVED_REQ_RE = re.compile(r"^req_[A-Za-z0-9_-]{1,64}$")
+_DEFAULT_WA_TEXT_QUERY = "text=Hola%2C%20quiero%20probar%20TAVI"
+
+
+def _wa_me_cta_href(raw_url: str) -> str:
+    """Ensure bare wa.me links prefill a ready-to-send greeting while preserving explicit params."""
+    cleaned = raw_url.strip()
+    if "?" in cleaned:
+        return cleaned
+    return f"{cleaned}?{_DEFAULT_WA_TEXT_QUERY}"
 
 
 class ChatHistoryItem(BaseModel):
@@ -134,39 +144,39 @@ _DEMO_SCENARIOS: dict[str, _DemoScenario] = {
     ),
     "estudio": _DemoScenario(
         slug="estudio",
-        tab_label="Estudio creativo",
-        business_label="El estudio creativo",
+        tab_label="Encargos y relevo",
+        business_label="El taller de producción local",
         ref_a="A17",
         alias_a="Café Aurora",
-        product_a="Campaña 3 reels · primer corte viernes",
+        product_a="Paquete de menús impresos y señalética · entrega viernes",
         ref_b="B18",
-        alias_b="Studio Norte",
-        product_b="Video lanzamiento · entrega lunes",
-        total_mxn="MXN 12,000.00",
-        deposit_mxn="MXN 6,000.00",
-        balance_after_a="MXN 6,000.00",
-        owner_prompt="«Cobra el anticipo de la campaña de Café Aurora»",
+        alias_b="Panadería Norte",
+        product_b="Empaque impreso y etiquetas · entrega lunes",
+        total_mxn="MXN 4,800.00",
+        deposit_mxn="MXN 2,400.00",
+        balance_after_a="MXN 2,400.00",
+        owner_prompt="«Cobra el anticipo del encargo de Café Aurora»",
         ops_role_label="Producción",
-        ready_label="Listo para rodaje",
-        qr_payload="CODI_DEMO_SINTETICO_AURORA_A17_MXN_6000",
+        ready_label="Listo para producir",
+        qr_payload="CODI_DEMO_SINTETICO_AURORA_A17_MXN_2400",
     ),
     "servicios": _DemoScenario(
         slug="servicios",
-        tab_label="Servicios",
-        business_label="La empresa de renta y montaje",
+        tab_label="Servicios técnicos",
+        business_label="La cuadrilla de mantenimiento e instalación",
         ref_a="E12",
         alias_a="Terraza Juárez",
-        product_a="Paquete Audio B · montaje sábado",
+        product_a="Instalación de equipo de clima · servicio sábado",
         ref_b="E13",
         alias_b="Foro Roma",
-        product_b="Paquete Audio B · montaje sábado",
-        total_mxn="MXN 8,000.00",
-        deposit_mxn="MXN 4,000.00",
-        balance_after_a="MXN 4,000.00",
-        owner_prompt="«Cobra el anticipo del montaje de Terraza Juárez»",
-        ops_role_label="Bodega",
-        ready_label="Listo para cargar",
-        qr_payload="CODI_DEMO_SINTETICO_TERRAZA_E12_MXN_4000",
+        product_b="Instalación de equipo de clima · servicio sábado",
+        total_mxn="MXN 4,000.00",
+        deposit_mxn="MXN 2,000.00",
+        balance_after_a="MXN 2,000.00",
+        owner_prompt="«Cobra el anticipo del servicio de Terraza Juárez»",
+        ops_role_label="Cuadrilla",
+        ready_label="Autorizado para iniciar",
+        qr_payload="CODI_DEMO_SINTETICO_TERRAZA_E12_MXN_2000",
     ),
 }
 
@@ -218,7 +228,7 @@ def build_kitchen_and_landing_router(
     base = public_base_url.rstrip("/")
     og_image_url = f"{base}/static/og-tavi.png"
 
-    @router.get("/healthz")
+    @router.api_route("/healthz", methods=["GET", "HEAD"])
     def healthz() -> JSONResponse:
         return JSONResponse(status_code=200, content={"status": "ok", "service": "tavi"})
 
@@ -245,12 +255,12 @@ def build_kitchen_and_landing_router(
                 "kitchen_view",
             ],
             "tools": _PUBLIC_MCP_TOOLS,
-            "auth_model": "bearer_client_token_with_individual_revocation",
+            "auth_model": "tool_arg_client_token_with_individual_revocation",
             "whatsapp_webhook_configured": whatsapp_webhook_configured,
         }
         return JSONResponse(status_code=200, content=payload)
 
-    @router.get("/ficha", response_class=HTMLResponse)
+    @router.api_route("/ficha", methods=["GET", "HEAD"], response_class=HTMLResponse)
     def public_agent_card() -> HTMLResponse:
         content = (
             "<section class='tavi-card tavi-stack'>"
@@ -265,6 +275,9 @@ def build_kitchen_and_landing_router(
             f"<dd><code>{html.escape(base)}/mcp</code></dd>"
             "<dt>Manifiesto JSON</dt>"
             f"<dd><code>{html.escape(base)}/.well-known/tavi-agent.json</code></dd>"
+            "<dt>Autenticación MCP (MVP)</dt>"
+            "<dd>Credencial <code>client_token</code> revocable por agente desde "
+            "<code>/panel</code> (pasada como parámetro de herramienta; nunca por chat).</dd>"
             "</dl>"
             "</section>"
             "<section class='tavi-card tavi-stack'>"
@@ -290,7 +303,7 @@ def build_kitchen_and_landing_router(
         )
         return HTMLResponse(content=body, status_code=200)
 
-    @router.get("/privacidad", response_class=HTMLResponse)
+    @router.api_route("/privacidad", methods=["GET", "HEAD"], response_class=HTMLResponse)
     def privacy_policy_page() -> HTMLResponse:
         content = (
             "<section class='tavi-card tavi-stack'>"
@@ -309,10 +322,16 @@ def build_kitchen_and_landing_router(
             "<code>/onboarding-codi</code> y nunca se persiste en texto plano ni se envía a "
             "modelos de lenguaje. Los teléfonos pagadores de Push CoDi son efímeros en memoria "
             "en <code>/approve/{id}</code>.</li>"
-            "<li class='tavi-list-item'><strong>Memoria conversacional acotada:</strong> los "
-            "turnos de WhatsApp se redactan de datos sensibles antes de guardarse, operan en "
-            "ventana deslizante de 12 horas por comercio y pueden borrarse al instante "
-            "escribiendo <code>reiniciar chat</code> o revocando el enlace.</li>"
+            "<li class='tavi-list-item'><strong>Notas de voz efímeras:</strong> los audios de "
+            "WhatsApp (máx. 5 MiB) se descargan solo en memoria RAM, se transcriben con "
+            "<code>gemini-transcribe-1</code> (<code>store=false</code>), jamás se guardan en "
+            "disco ni en PostgreSQL y pasan por las mismas guardias PII pre-LLM y no custodiales "
+            "que el texto.</li>"
+            "<li class='tavi-list-item'><strong>Memoria conversacional acotada y cuota anti-abuso:"
+            "</strong> los turnos de WhatsApp se redactan de datos sensibles antes de guardarse, "
+            "operan en ventana deslizante de 12 horas por comercio, aplican límites por "
+            "remitente (hash) y pueden borrarse al instante escribiendo "
+            "<code>reiniciar chat</code> o revocando el enlace.</li>"
             "<li class='tavi-list-item'><strong>Control y revocación:</strong> cada agente MCP "
             "o ayudante cuenta con credenciales independientes y revocables desde "
             "<code>/panel</code>.</li>"
@@ -335,14 +354,25 @@ def build_kitchen_and_landing_router(
         )
         return HTMLResponse(content=body, status_code=200)
 
-    @router.get("/", response_class=HTMLResponse)
+    @router.get("/whatsapp", response_class=RedirectResponse)
+    def whatsapp_direct_redirect() -> RedirectResponse:
+        if whatsapp_wa_me_url and whatsapp_wa_me_url.startswith("https://wa.me/"):
+            return RedirectResponse(url=_wa_me_cta_href(whatsapp_wa_me_url), status_code=302)
+        return RedirectResponse(url="/simulador", status_code=302)
+
+    @router.api_route("/", methods=["GET", "HEAD"], response_class=HTMLResponse)
     def landing_page() -> HTMLResponse:
         whatsapp_link = ""
+        demo_note = "Demo web simplificada. Sin registro ni dinero real."
         if whatsapp_wa_me_url and whatsapp_wa_me_url.startswith("https://wa.me/"):
             whatsapp_link = (
-                "<a class='tavi-hero-channel' "
-                f"href='{html.escape(whatsapp_wa_me_url, quote=True)}'>"
+                "<a class='tavi-btn tavi-btn-primary' "
+                f"href='{html.escape(_wa_me_cta_href(whatsapp_wa_me_url), quote=True)}'>"
                 f"{ICON_WHATSAPP} Empezar en WhatsApp</a>"
+            )
+            demo_note = (
+                "Experiencia principal en WhatsApp (Early Beta sintética) o espejo web "
+                "simplificado. Sin registro ni dinero real."
             )
 
         content = (
@@ -350,16 +380,21 @@ def build_kitchen_and_landing_router(
             "<div class='tavi-hero-intro'>"
             "<h1 class='tavi-title'>Cobra con CoDi y organiza tu negocio "
             "desde el chat que ya usas</h1>"
-            "<p class='tavi-lead'>Para microempresas y autoempleados en México (tickets de "
-            "MXN 350 a MXN 4,000). Organiza citas, pedidos y saldos fiados en lenguaje natural "
-            "y cobra con 0% comisión CoDi directo a tu banco — frente a 4% a 7% de links de pago "
-            "remotos, sin comprobantes editados y sin que nadie custodie tu dinero.</p>"
+            "<p class='tavi-lead'>Para microempresas y autoempleados en México (servicios de "
+            "MXN 350 a MXN 6,000; anticipos desde MXN 150). Organiza citas, pedidos y saldos "
+            "fiados por texto o nota de voz y cobra con 0% comisión CoDi (QR o Push) directo a "
+            "tu banco — ahorrando 4.1% a 7.1% frente a links remotos, y desambiguando anticipos "
+            "iguales para tu equipo sin compartir tu banca ni custodiar tu dinero.</p>"
             "<div class='tavi-hero-actions'>"
-            "<a class='tavi-btn tavi-btn-primary' href='/simulador'>Ver cómo funciona</a>"
-            "<a class='tavi-btn tavi-btn-outline' href='/login'>Abrir panel y chat</a>"
             f"{whatsapp_link}"
+            "<a class='tavi-btn tavi-btn-primary' href='/demo?step=1'>Ver cómo funciona</a>"
+            "<a class='tavi-btn tavi-btn-outline' href='/login'>Abrir panel y chat</a>"
             "</div>"
-            "<p class='tavi-note'>Ejemplo interactivo. Sin registro ni dinero real.</p>"
+            "<div class='tavi-hero-channels'>"
+            "<a class='tavi-hero-channel' href='/simulador'>"
+            f"{ICON_WEB} Pruébalo en la web</a>"
+            "</div>"
+            f"<p class='tavi-note'>{demo_note}</p>"
             "</div>"
             "<div class='tavi-hero-stage'>"
             "<div class='tavi-hero-backdrop'>"
@@ -403,7 +438,8 @@ def build_kitchen_and_landing_router(
             "<div class='tavi-section-head'>"
             "<h2 class='tavi-h2 tavi-m0'>Tus pedidos, clientes y cobros en lenguaje natural</h2>"
             "<p class='tavi-note tavi-m0'>En lugar de llenar formularios o perder cuentas entre "
-            "capturas, escribes como hablas y TAVI mantiene cada pedido y saldo al centavo.</p>"
+            "capturas, escribes o envías una nota de voz en WhatsApp y TAVI mantiene cada pedido "
+            "y saldo al centavo.</p>"
             "</div>"
             "<div class='tavi-prompt-grid'>"
             "<article class='tavi-prompt-card'>"
@@ -496,10 +532,10 @@ def build_kitchen_and_landing_router(
             "verificado.</p>"
             "</article>"
             "<article class='tavi-story-step'>"
-            "<strong>No custodial y 0% comisión CoDi</strong>"
-            "<p class='tavi-note tavi-m0'>Ningún modelo de IA mueve dinero ni autoaprueba QRs. "
-            "Tu CLABE nunca pasa por el chat y cada cobro se verifica directo con Pey vía "
-            "Standard Webhooks.</p>"
+            "<strong>No custodial y 0% comisión CoDi (QR y Push)</strong>"
+            "<p class='tavi-note tavi-m0'>Ningún modelo de IA mueve dinero ni autoaprueba QRs ni "
+            "envíos Push. Tu CLABE nunca pasa por el chat y cada abono se verifica directo con "
+            "Pey vía Standard Webhooks.</p>"
             "</article>"
             "</div>"
             "</section>"
@@ -571,7 +607,7 @@ def build_kitchen_and_landing_router(
         )
         return HTMLResponse(content=body, status_code=200)
 
-    @router.get("/evidencia", response_class=HTMLResponse)
+    @router.api_route("/evidencia", methods=["GET", "HEAD"], response_class=HTMLResponse)
     def formal_evidence_page() -> HTMLResponse:
         content = (
             "<section class='tavi-card tavi-stack'>"
@@ -617,6 +653,31 @@ def build_kitchen_and_landing_router(
             "</ul>"
             "</section>"
             "<section class='tavi-card tavi-stack'>"
+            "<span class='tavi-pill tavi-pill-verified'>"
+            "163 pruebas PG17 · Piloto Pey · TAVI-Simula</span>"
+            "<h2 class='tavi-h2'>"
+            "Verificación productiva, suite automatizada y evaluación sintética</h2>"
+            "<ul class='tavi-list'>"
+            "<li class='tavi-list-item'><strong>Piloto productivo con Pey "
+            "(12-13 dic 2026):</strong> "
+            "QR CoDi de <code>MXN 0.01</code> <strong>liquidado E2E</strong> (<code>POST /codi/qr "
+            "201</code>, <code>GET /transaction/{id} 200</code>, webhook <code>200</code>, "
+            "alerta automática en WhatsApp y liberación de <code>A17</code> en "
+            "<code>/cocina</code> "
+            "con <code>B18</code> pendiente), más envío API Push CoDi verificado "
+            "(<code>POST /codi/pn 200</code>).</li>"
+            "<li class='tavi-list-item'><strong>Suite offline reproducible:</strong> "
+            "<code>163</code> pruebas sobre PostgreSQL 17 efímero sin red ni dinero real, "
+            "<code>mypy --strict</code> y <code>6/6</code> contratos "
+            "<code>import-linter</code>.</li>"
+            "<li class='tavi-list-item'><strong>TAVI-Simula (basado en <em>Simula</em>, "
+            "<code>arXiv:2603.29791</code>):</strong> <code>24/24</code> (<code>100%</code>) en "
+            "<code>discovery_v2</code> y <code>12/12</code> (<code>100%</code>, "
+            "<code>IC95 Wilson: 75.7%-100.0%</code>) en <code>holdout_v2</code> congelado sobre "
+            "verticales DENUE inéditas (<code>docs/EVALUACION_SIMULA.md</code>).</li>"
+            "</ul>"
+            "</section>"
+            "<section class='tavi-card tavi-stack'>"
             "<span class='tavi-pill tavi-pill-verified'>13 rondas · 707 páginas</span>"
             "<h2 class='tavi-h2'>Evidencia empírica de mercado y regulación (diciembre 2026)</h2>"
             "<p class='tavi-m0'>Cada decisión de diseño y experiencia de TAVI surge de un "
@@ -624,10 +685,14 @@ def build_kitchen_and_landing_router(
             "ENDUTIH 2025, CNBV PAIF 2026 y Circulares 9/2026, 2/2025 y 11/2026 de Banxico), "
             "documentado en <code>docs/INVESTIGACION_Y_DECISIONES.md</code>:</p>"
             "<ul class='tavi-list'>"
-            "<li class='tavi-list-item'><strong>Zona Dulce (MXN 350 a MXN 6,000):</strong> "
-            "ahorro de 4.1% a 7.1% frente a links de pago remotos (0% CoDi), descartando "
-            "explícitamente tienditas y ambulantes menores a MXN 150 y distribuidoras de "
-            "6 a 50 empleados (85.7% ya opera con software contable).</li>"
+            "<li class='tavi-list-item'><strong>Zona Dulce (MXN 350 a MXN 6,000 de valor total; "
+            "anticipos desde MXN 150-250):</strong> ahorro de 4.1% a 7.1% frente a links de pago "
+            "remotos (0% CoDi), descartando explícitamente mostrador menor a MXN 150 y "
+            "distribuidoras de 6 a 50 empleados (85.7% ya opera con software contable).</li>"
+            "<li class='tavi-list-item'><strong>Contrapunto empírico (SPEI manual 0%):</strong> "
+            "para un autoempleado con pocos cobros al mes, SPEI manual ya es gratuito; TAVI "
+            "apunta al punto donde SPEI manual se rompe (anticipos iguales, ayudante sin acceso "
+            "bancario y comprobantes editados), sujeto a validación de retención en campo.</li>"
             "<li class='tavi-list-item'><strong>Clúster Ganador (6 verticales micro):</strong> "
             "uñas y venta social (26/30), repostería con ayudante (26/30), florerías por "
             "WhatsApp (26/30), técnicos móviles de aire acondicionado y plomería (26/30), "
@@ -635,6 +700,21 @@ def build_kitchen_and_landing_router(
             "<li class='tavi-list-item'><strong>Ventana del 14 de diciembre de 2026:</strong> "
             "Circular 9/2026 (botón unificado SPEI/CoDi/DiMo de máximo 4 pasos, incluido Nu), "
             "tope de 6,000 UDIs y cuenta Nivel 2 Bis sin RFC.</li>"
+            "</ul>"
+            "</section>"
+            "<section class='tavi-card tavi-stack'>"
+            "<h2 class='tavi-h2'>Límites conocidos del MVP y próximos retos (Fase 2)</h2>"
+            "<ul class='tavi-list'>"
+            "<li class='tavi-list-item'><strong>Pooling de BD:</strong> hoy abre conexión por "
+            "transacción; &gt;25-30 solicitudes concurrentes requieren <code>psycopg_pool</code> "
+            "/ <code>PgBouncer</code> y RLS por <code>shop_id</code>.</li>"
+            "<li class='tavi-list-item'><strong>Alertas de WhatsApp tras reinicio y webhook "
+            "asíncrono:</strong> persistir destinos cifrados con AEAD (TTL 24 h) y procesar "
+            "turnos LLM en cola tras devolver <code>200 OK</code> inmediato a Meta.</li>"
+            "<li class='tavi-list-item'><strong>MCP y cobertura:</strong> migrar "
+            "<code>client_token</code> a cabecera ASGI <code>Authorization: Bearer</code>, "
+            "escalar <code>TAVI-Simula</code> a <code>N &gt;= 500</code> y añadir "
+            "<code>update_order</code> / <code>cancel_order</code>.</li>"
             "</ul>"
             "<div class='tavi-btn-row'>"
             "<a class='tavi-btn tavi-btn-primary' href='/simulador'>"
@@ -1648,8 +1728,9 @@ def build_kitchen_and_landing_router(
             "data-scenario='mascotas'>Estética canina · Luna (24/30)</button>"
             "</div>"
             "<div id='tavi-scenario-banner' class='tavi-scenario-banner'>"
-            "Escenario real · Miércoles mediodía: llegan dos anticipos idénticos de MXN 350.00 "
-            "y el ayudante en cocina espera luz verde sin acceso a tu cuenta bancaria."
+            "Escenario ilustrativo (datos sintéticos) · Miércoles mediodía: llegan dos anticipos "
+            "idénticos de MXN 350.00 y el ayudante en cocina espera luz verde sin acceso a tu "
+            "cuenta bancaria."
             "</div>"
             "<div id='tavi-messages' class='tavi-chat-messages' aria-live='polite'>"
             "<div class='tavi-date-divider'>Simulador interactivo · datos sintéticos</div>"

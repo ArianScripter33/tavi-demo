@@ -91,6 +91,7 @@ src/tavi/whatsapp/__init__.py
 src/tavi/whatsapp/client.py
 src/tavi/whatsapp/config.py
 src/tavi/whatsapp/service.py
+src/tavi/whatsapp/transcribe.py
 src/tavi/whatsapp/webhook.py
 tests/__init__.py
 tests/cases/anticipos_iguales.json
