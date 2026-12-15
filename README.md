@@ -22,8 +22,8 @@
 
 ### Videos del proyecto
 
-- **Demo técnica oficial (`<= 3 min`):** publicada en la entrega oficial del portal `pey.build` *(agregar enlace público de Drive/YouTube al publicar la entrega).*
-- **Pieza comercial conceptual (`45 s`):** disponible como material complementario en enlace de Drive/YouTube aparte *(no sustituye la demo técnica verificada).*
+- **Demo técnica oficial (`02:54`):** [Ver en Google Drive](https://drive.google.com/file/d/1TGySzcymUmJy6N_e15gOyAx-XtpKVXGv/view?usp=sharing) - prueba real `MXN 0.01` con Pey, roles, núcleo MCP desacoplado, TAVI-Simula e impacto CoDi.
+- **Pieza comercial conceptual (`60 s`, material complementario):** [Ver en Google Drive](https://drive.google.com/file/d/1lzRFJ7fAEQr2q2lXIspS-bnu_E342gRD/view?usp=sharing) *(dramatización comercial; no sustituye la demo técnica verificada).*
 
 ---
 
