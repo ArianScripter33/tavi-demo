@@ -94,10 +94,21 @@ def build_approve_router(
     router = APIRouter()
 
     @router.get("/login", response_class=HTMLResponse)
-    def login_page(request: Request, draft_ref: str = Query(default="")) -> HTMLResponse:
+    def login_page(
+        request: Request,
+        draft_ref: str = Query(default=""),
+        err: str = Query(default=""),
+    ) -> HTMLResponse:
         demo_section = ""
         if enable_demo_login:
             escaped_ref = html.escape(draft_ref)
+            helper_err_banner = (
+                "<div class='tavi-alert-err'>Código de ayudante inválido, vencido o ya "
+                "utilizado. Pide uno nuevo desde <code>/panel</code> o con "
+                "<code>/ayudante</code> en WhatsApp.</div>"
+                if err == "invalid_helper_code"
+                else ""
+            )
             demo_section = (
                 "<section class='tavi-card tavi-stack'>"
                 "<h2 class='tavi-h2'>Acceso de evaluación (datos sintéticos)</h2>"
@@ -117,6 +128,22 @@ def build_approve_router(
                 "Entrar como Cocina · Obrador A</button>"
                 "</form>"
                 "</div>"
+                "</section>"
+                "<section class='tavi-card tavi-stack'>"
+                "<h2 class='tavi-h2'>Acceso con código de ayudante</h2>"
+                "<p class='tavi-note tavi-mt0'>Si recibiste un código único "
+                "(<code>tavi_pilot_...</code>) desde <code>/panel</code> o WhatsApp, "
+                "ingrésalo aquí para entrar a <code>/cocina</code> con solo tus pedidos "
+                "asignados.</p>"
+                f"{helper_err_banner}"
+                "<form method='post' action='/login/helper-code' class='tavi-stack'>"
+                f"<input type='hidden' name='draft_ref' value='{escaped_ref}'/>"
+                "<label for='helper-code'>Código de ayudante (1 solo uso)</label>"
+                "<input type='password' id='helper-code' name='code' "
+                "autocomplete='off' spellcheck='false' placeholder='tavi_pilot_...' required/>"
+                "<button class='tavi-btn tavi-btn-primary' type='submit'>"
+                "Entrar como ayudante</button>"
+                "</form>"
                 "</section>"
             )
 
@@ -224,6 +251,40 @@ def build_approve_router(
             target = "/chat" if profile == "owner" else "/cocina"
 
         response = RedirectResponse(url=target, status_code=303)
+        response.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=raw_session,
+            httponly=True,
+            samesite="lax",
+            secure=secure_cookies,
+        )
+        return response
+
+    @router.post("/login/helper-code", response_class=RedirectResponse)
+    def login_helper_code_submit(
+        request: Request,
+        code: str = Form(default=""),
+        draft_ref: str = Form(default=""),
+    ) -> RedirectResponse:
+        del draft_ref
+        if not enable_demo_login:
+            raise ForbiddenError("El acceso de ayudante por código demo está deshabilitado")
+        _enforce_same_origin_post(request)
+
+        try:
+            raw_session, _ = identity.redeem_helper_access_code(code.strip())
+        except UnauthorizedError:
+            return RedirectResponse(url="/login?err=invalid_helper_code", status_code=303)
+
+        prior_cookie = request.cookies.get(SESSION_COOKIE_NAME)
+        if prior_cookie:
+            try:
+                prior_actor, _ = identity.authenticate_web_session(prior_cookie)
+                identity.revoke_web_session(actor=prior_actor)
+            except (UnauthorizedError, ForbiddenError):
+                pass
+
+        response = RedirectResponse(url="/cocina", status_code=303)
         response.set_cookie(
             key=SESSION_COOKIE_NAME,
             value=raw_session,

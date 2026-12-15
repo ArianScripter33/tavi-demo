@@ -347,6 +347,45 @@ class IdentityService:
             role: Role = membership["role"]
             return raw_session, role
 
+    def redeem_helper_access_code(self, raw_code: str) -> tuple[str, Role]:
+        invalid = "Código de ayudante inválido o vencido"
+        if not raw_code.startswith("tavi_pilot_") or len(raw_code) != 54:
+            raise UnauthorizedError(invalid)
+        raw_session = f"tavi_web_{secrets.token_urlsafe(32)}"
+        code_hash = hash_secret(raw_code)
+        with transaction(self._dsn) as conn:
+            pending = conn.execute(
+                """
+                SELECT shop_id, person_id FROM web_sessions
+                WHERE session_token_hash = %s AND status = 'pending'
+                """,
+                (code_hash,),
+            ).fetchone()
+            if pending is None:
+                raise UnauthorizedError(invalid)
+            membership = conn.execute(
+                """
+                SELECT role FROM memberships
+                WHERE shop_id = %s AND person_id = %s AND status = 'active'
+                FOR UPDATE
+                """,
+                (pending["shop_id"], pending["person_id"]),
+            ).fetchone()
+            if membership is None or membership["role"] != "kitchen":
+                raise UnauthorizedError(invalid)
+            redeemed = conn.execute(
+                """
+                UPDATE web_sessions SET session_token_hash = %s, status = 'active'
+                WHERE session_token_hash = %s AND status = 'pending'
+                  AND expires_at > clock_timestamp()
+                RETURNING id
+                """,
+                (hash_secret(raw_session), code_hash),
+            ).fetchone()
+            if redeemed is None:
+                raise UnauthorizedError(invalid)
+            return raw_session, "kitchen"
+
     def issue_beta_handoff_code(
         self,
         *,

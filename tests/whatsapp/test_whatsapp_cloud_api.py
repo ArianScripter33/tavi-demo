@@ -353,7 +353,8 @@ def test_unlinked_onboarding_buttons_example_mcp_prompt_and_human_handoff(dsn: s
             ).status_code
             == 200
         )
-        assert "Atención humana" in sent[4]["text"]["body"]
+        assert "https://tavi.example.mx/ficha" in sent[4]["text"]["body"]
+    assert "un operador revisará" not in sent[4]["text"]["body"]
 
 
 def test_wamid_idempotency_and_status_only_webhook(dsn: str) -> None:
@@ -944,6 +945,10 @@ def test_whatsapp_early_beta_judge_interactive_flow_and_prefilled_wa_me(dsn: str
     assert len(sent) == 1
     assert sent[-1]["type"] == "interactive"
     assert sent[-1]["interactive"]["type"] == "button"
+    welcome = sent[-1]["interactive"]["body"]["text"]
+    assert "datos sintéticos" in welcome
+    assert "sin dinero real" in welcome
+    assert "PostgreSQL" not in welcome
     btn_ids = [b["reply"]["id"] for b in sent[-1]["interactive"]["action"]["buttons"]]
     assert btn_ids == ["wa_charge_a17", "wa_list_orders", "wa_connect_mcp"]
 
@@ -1465,3 +1470,221 @@ def test_whatsapp_per_sender_rate_limiter_protects_live_mode_quotas(dsn: str) ->
     raw_ok = _build_text_webhook(wamid="wamid.rl.other", sender=other_judge, body="Hola")
     service.handle_webhook(raw_body=raw_ok, signature_header=_sign_meta_payload(raw_ok))
     assert sent[-1]["type"] == "interactive"
+
+
+def test_whatsapp_ayudante_onboarding_redemption_isolation_and_payment_alert(dsn: str) -> None:
+    """Option A + /ayudante: owner creates helper in WhatsApp and helper redeems without beta-*."""
+    import re
+
+    from tavi.domain.models import PaymentAppliedNotice
+
+    seed_synthetic_demo(dsn)
+    identity = IdentityService(dsn)
+    orders = OrderService(dsn, identity)
+    sent: list[dict[str, Any]] = []
+
+    def _wa_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/messages"):
+            body = json.loads(request.content.decode("utf-8"))
+            if body.get("status") != "read":
+                sent.append(body)
+        return httpx.Response(200, json={"messages": [{"id": f"wamid.out.{len(sent)}"}]})
+
+    cfg = WhatsAppCloudConfig(
+        phone_number_id=_TEST_PHONE_NUMBER_ID,
+        access_token=_TEST_ACCESS_VALUE,
+        app_secret=_TEST_APP_KEY,
+        verify_token=_TEST_VERIFY_VALUE,
+        base_url="https://graph.synthetic.local",
+    )
+    client = WhatsAppCloudClient(cfg, transport=httpx.MockTransport(_wa_handler))
+    service = WhatsAppChannelService(
+        dsn=dsn,
+        orders=orders,
+        client=client,
+        config=cfg,
+        public_base_url="https://tavi-demo.onrender.com",
+        chat_agent=DeterministicChatAgent(orders),
+        enable_self_serve_beta=True,
+    )
+
+    owner_phone = "5215599990001"
+    helper_phone = "5215599990002"
+
+    # Link owner to obrador-A first (simulating an active business owner).
+    _, owner_tok, _ = identity.create_web_session(shop_id="obrador-A", person_id="duena-ficticia")
+    owner_actor, _ = identity.authenticate_web_session(owner_tok)
+    owner_grant_id, _ = identity.grant_client(
+        shop_id="obrador-A",
+        person_id="duena-ficticia",
+        client_name="wa-owner-ayudante-test",
+        scopes=["orders:read", "orders:write", "requests:prepare", "members:manage"],
+    )
+    service.link_phone(
+        actor=owner_actor,
+        person_id="duena-ficticia",
+        client_grant_id=owner_grant_id,
+        wa_id=owner_phone,
+    )
+
+    # 1. Owner sends /ayudante -> receives concise help + /panel URL.
+    raw_help = _build_text_webhook(wamid="wamid.hlp.1", sender=owner_phone, body="/ayudante")
+    service.handle_webhook(raw_body=raw_help, signature_header=_sign_meta_payload(raw_help))
+    assert "/ayudante Beto" in str(sent[-1]["text"]["body"])
+    assert "/panel" in str(sent[-1]["text"]["body"])
+
+    # 2. PII in /ayudante arguments (phone number) is blocked.
+    raw_pii = _build_text_webhook(
+        wamid="wamid.hlp.2",
+        sender=owner_phone,
+        body="/ayudante Beto 5512345678",
+    )
+    service.handle_webhook(raw_body=raw_pii, signature_header=_sign_meta_payload(raw_pii))
+    assert "no escribas teléfonos" in str(sent[-1]["text"]["body"]).lower()
+
+    # 3. Owner creates Beto assigned to A17 -> 2 bubbles, code NOT stored in whatsapp_chat_turns.
+    before_count = len(sent)
+    raw_create = _build_text_webhook(
+        wamid="wamid.hlp.3",
+        sender=owner_phone,
+        body="/ayudante Beto A17",
+    )
+    service.handle_webhook(raw_body=raw_create, signature_header=_sign_meta_payload(raw_create))
+    assert len(sent) - before_count == 2
+    owner_bubble = str(sent[-2]["text"]["body"])
+    forward_bubble = str(sent[-1]["text"]["body"])
+    assert "Beto" in owner_bubble
+    assert "A17" in owner_bubble
+    code_match = re.search(r"(tavi_pilot_[A-Za-z0-9_-]{43})", forward_bubble)
+    assert code_match is not None
+    access_code = code_match.group(1)
+
+    conn = open_connection(dsn)
+    try:
+        leaked = conn.execute(
+            "SELECT COUNT(*) AS c FROM whatsapp_chat_turns WHERE content LIKE '%tavi_pilot_%'"
+        ).fetchone()
+        assert leaked is not None
+        assert int(leaked["c"]) == 0
+    finally:
+        conn.close()
+
+    # 4. Unlinked helper phone sending invalid tavi_pilot_ code MUST NOT spawn a beta-* shop!
+    raw_bad = _build_text_webhook(
+        wamid="wamid.hlp.4",
+        sender=helper_phone,
+        body="tavi_pilot_invalid_short",
+    )
+    service.handle_webhook(raw_body=raw_bad, signature_header=_sign_meta_payload(raw_bad))
+    assert "no es válido" in str(sent[-1]["text"]["body"]).lower()
+    conn = open_connection(dsn)
+    try:
+        beta_shops = conn.execute(
+            "SELECT COUNT(*) AS c FROM shops WHERE id LIKE 'beta-%'"
+        ).fetchone()
+        assert beta_shops is not None
+        assert int(beta_shops["c"]) == 0
+    finally:
+        conn.close()
+
+    # 5. Owner accidentally sending code to their own linked chat does NOT rebind owner.
+    raw_owner_self = _build_text_webhook(
+        wamid="wamid.hlp.5",
+        sender=owner_phone,
+        body=access_code,
+    )
+    service.handle_webhook(
+        raw_body=raw_owner_self,
+        signature_header=_sign_meta_payload(raw_owner_self),
+    )
+    assert "ya está vinculado" in str(sent[-1]["text"]["body"]).lower()
+
+    # 6. Unlinked helper phone redeems valid code -> links as kitchen to obrador-A, sees ONLY A17.
+    before_redeem = len(sent)
+    raw_redeem = _build_text_webhook(
+        wamid="wamid.hlp.6",
+        sender=helper_phone,
+        body=access_code,
+    )
+    service.handle_webhook(raw_body=raw_redeem, signature_header=_sign_meta_payload(raw_redeem))
+    assert len(sent) - before_redeem == 2
+    confirm_msg = str(sent[-2]["text"]["body"])
+    orders_msg = str(sent[-1]["text"]["body"])
+    assert "Beto" in confirm_msg
+    assert "A17" in orders_msg
+    assert "B18" not in orders_msg
+    assert "Ana" not in orders_msg
+    assert "MXN" not in orders_msg
+
+    # Verify zero beta-* shops were created for helper_phone.
+    conn = open_connection(dsn)
+    try:
+        beta_shops_2 = conn.execute(
+            "SELECT COUNT(*) AS c FROM shops WHERE id LIKE 'beta-%'"
+        ).fetchone()
+        assert beta_shops_2 is not None
+        assert int(beta_shops_2["c"]) == 0
+    finally:
+        conn.close()
+
+    # 7. Helper cannot invoke /ayudante.
+    raw_hlp_cmd = _build_text_webhook(
+        wamid="wamid.hlp.7",
+        sender=helper_phone,
+        body="/ayudante Otro",
+    )
+    service.handle_webhook(raw_body=raw_hlp_cmd, signature_header=_sign_meta_payload(raw_hlp_cmd))
+    assert "solo la dueña" in str(sent[-1]["text"]["body"]).lower()
+
+    # 8. Replay of consumed code from a third unlinked phone fails.
+    third_phone = "5215599990003"
+    raw_replay = _build_text_webhook(
+        wamid="wamid.hlp.8",
+        sender=third_phone,
+        body=access_code,
+    )
+    service.handle_webhook(raw_body=raw_replay, signature_header=_sign_meta_payload(raw_replay))
+    assert "no es válido" in str(sent[-1]["text"]["body"]).lower()
+
+    # 9. Payment applied on A17 sends isolated kitchen alert directly to Beto's phone.
+    before_alert = len(sent)
+    notified = service.notify_payment_applied(
+        PaymentAppliedNotice(
+            shop_id="obrador-A",
+            order_id="A17",
+            reference="A17",
+            customer_alias="Ana",
+            product="Pastel de chocolate",
+            amount_cents=35000,
+            total_cents=70000,
+            deposit_applied_cents=35000,
+            transaction_id="tx_ayudante_001",
+            ready_to_prepare=True,
+        )
+    )
+    assert notified is True
+    helper_alerts = [m for m in sent[before_alert:] if m.get("to") == helper_phone]
+    assert len(helper_alerts) == 1
+    helper_alert_body = str(helper_alerts[0]["text"]["body"])
+    assert "A17" in helper_alert_body
+    assert "Ana" not in helper_alert_body
+    assert "MXN" not in helper_alert_body
+
+    # 10. Offboarding Beto revokes WhatsApp link and lets Beto's phone redeem a fresh code cleanly.
+    members = identity.list_shop_members(actor=owner_actor)
+    beto = next(m for m in members if m["display_name"] == "Beto")
+    identity.offboard_member(actor=owner_actor, target_person_id=str(beto["person_id"]))
+
+    fresh_helper = identity.create_helper_member(
+        actor=owner_actor,
+        display_name="Beto Reingreso",
+        assign_order_id="B18",
+    )
+    raw_relink = _build_text_webhook(
+        wamid="wamid.hlp.9",
+        sender=helper_phone,
+        body=str(fresh_helper["access_code"]),
+    )
+    service.handle_webhook(raw_body=raw_relink, signature_header=_sign_meta_payload(raw_relink))
+    assert "B18" in str(sent[-1]["text"]["body"])
+    assert "A17" not in str(sent[-1]["text"]["body"])

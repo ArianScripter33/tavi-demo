@@ -2487,3 +2487,140 @@ def test_mcp_create_order_auto_reference_idempotency_and_chat_dispute_status(dsn
     chat_view = format_chat_order(first)
     assert chat_view["review_status"] == "none"
     assert chat_view["payment_dispute_status"] == "none"
+
+
+def test_demo_mode_panel_helper_code_redeems_on_login_and_isolates_roles(dsn: str) -> None:
+    """Option A: public demo mode allows redeeming kitchen helper codes on /login."""
+    ensure_synthetic_demo_seeded(dsn)
+    identity = IdentityService(dsn)
+
+    app = create_app(
+        dsn,
+        public_base_url="https://tavi.example.mx",
+        enable_demo_login=True,
+        enable_pilot_login=False,
+    )
+
+    # 1. GET /login in public demo mode exposes helper-code form without pilot copy.
+    anon = TestClient(app, base_url="https://tavi.example.mx")
+    login_html = anon.get("/login")
+    assert login_html.status_code == 200
+    assert "Acceso con código de ayudante" in login_html.text
+    assert "/login/helper-code" in login_html.text
+    assert "Código privado de acceso" not in login_html.text
+
+    # 2. Owner signs in via demo and creates helper "Beto · Cocina" assigned to A17.
+    owner_client = TestClient(app, base_url="https://tavi.example.mx")
+    owner_login = owner_client.post(
+        "/login/demo",
+        data={"profile": "owner"},
+        headers={"Origin": "https://tavi.example.mx", "Sec-Fetch-Site": "same-origin"},
+        follow_redirects=False,
+    )
+    assert owner_login.status_code == 303
+    owner_cookie = owner_client.cookies.get(SESSION_COOKIE_NAME)
+    assert owner_cookie is not None
+    _, owner_csrf = identity.authenticate_web_session(owner_cookie)
+
+    created_resp = owner_client.post(
+        "/panel/helpers",
+        data={
+            "csrf_token": owner_csrf,
+            "display_name": "Beto · Cocina",
+            "assign_order_id": "A17",
+        },
+    )
+    assert created_resp.status_code == 200
+    assert "WhatsApp de TAVI" in created_resp.text
+    code_match = re.search(r"<code>(tavi_pilot_[A-Za-z0-9_-]+)</code>", created_resp.text)
+    assert code_match is not None
+    helper_code = code_match.group(1)
+
+    # 3. Cross-origin POST /login/helper-code is rejected (403).
+    cross = anon.post(
+        "/login/helper-code",
+        data={"code": helper_code},
+        headers={"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"},
+        follow_redirects=False,
+    )
+    assert cross.status_code == 403
+
+    # 4. Invalid code redirects cleanly and NEVER logs out an active owner session.
+    bad_resp = owner_client.post(
+        "/login/helper-code",
+        data={"code": "tavi_pilot_invalid"},
+        headers={"Origin": "https://tavi.example.mx", "Sec-Fetch-Site": "same-origin"},
+        follow_redirects=False,
+    )
+    assert bad_resp.status_code == 303
+    assert bad_resp.headers["location"] == "/login?err=invalid_helper_code"
+    assert owner_client.get("/panel").status_code == 200
+    err_page = anon.get("/login?err=invalid_helper_code")
+    assert "Código de ayudante inválido" in err_page.text
+
+    # 5. Owner pilot access code MUST be rejected by /login/helper-code (kitchen-only guard).
+    owner_pilot_code = identity.issue_pilot_access_code(
+        shop_id="obrador-A",
+        person_id="duena-ficticia",
+    )
+    owner_code_attempt = anon.post(
+        "/login/helper-code",
+        data={"code": owner_pilot_code},
+        headers={"Origin": "https://tavi.example.mx", "Sec-Fetch-Site": "same-origin"},
+        follow_redirects=False,
+    )
+    assert owner_code_attempt.status_code == 303
+    assert owner_code_attempt.headers["location"] == "/login?err=invalid_helper_code"
+
+    # 6. Helper redeems Beto's code -> lands on /cocina seeing ONLY A17, 403 on /panel & /chat.
+    helper_client = TestClient(app, base_url="https://tavi.example.mx")
+    ok_resp = helper_client.post(
+        "/login/helper-code",
+        data={"code": helper_code},
+        headers={"Origin": "https://tavi.example.mx", "Sec-Fetch-Site": "same-origin"},
+        follow_redirects=False,
+    )
+    assert ok_resp.status_code == 303
+    assert ok_resp.headers["location"] == "/cocina"
+
+    cocina = helper_client.get("/cocina")
+    assert cocina.status_code == 200
+    assert "A17" in cocina.text
+    assert "B18" not in cocina.text
+    assert "Ana" not in cocina.text
+    assert helper_client.get("/panel").status_code == 403
+    assert helper_client.get("/chat").status_code == 403
+
+    # 7. Code is strictly single-use: replaying it fails.
+    replay = anon.post(
+        "/login/helper-code",
+        data={"code": helper_code},
+        headers={"Origin": "https://tavi.example.mx", "Sec-Fetch-Site": "same-origin"},
+        follow_redirects=False,
+    )
+    assert replay.status_code == 303
+    assert replay.headers["location"] == "/login?err=invalid_helper_code"
+
+    # 8. Single-browser switch: an owner with an active cookie can redeem a second helper code.
+    created_resp_2 = owner_client.post(
+        "/panel/helpers",
+        data={
+            "csrf_token": owner_csrf,
+            "display_name": "Beto 2",
+            "assign_order_id": "B18",
+        },
+    )
+    code_match_2 = re.search(r"<code>(tavi_pilot_[A-Za-z0-9_-]+)</code>", created_resp_2.text)
+    assert code_match_2 is not None
+    switch_resp = owner_client.post(
+        "/login/helper-code",
+        data={"code": code_match_2.group(1)},
+        headers={"Origin": "https://tavi.example.mx", "Sec-Fetch-Site": "same-origin"},
+        follow_redirects=False,
+    )
+    assert switch_resp.status_code == 303
+    assert switch_resp.headers["location"] == "/cocina"
+    cocina_2 = owner_client.get("/cocina")
+    assert "B18" in cocina_2.text
+    assert "A17" not in cocina_2.text
+    assert owner_client.get("/panel").status_code == 403

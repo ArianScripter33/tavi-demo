@@ -15,6 +15,7 @@ from urllib.parse import quote
 
 import segno
 from psycopg.errors import UniqueViolation
+from psycopg.types.json import Jsonb
 
 from tavi.db.connection import open_connection, transaction
 from tavi.domain.clabe import detect_sensitive_pii, redact_sensitive_pii
@@ -69,6 +70,13 @@ _MD_BOLD_STAR_RE = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*")
 _MD_BOLD_UNDER_RE = re.compile(r"__(?=\S)(.+?)(?<=\S)__")
 _MD_BULLET_STAR_RE = re.compile(r"^[ \t]*\*[ \t]+", flags=re.MULTILINE)
 _MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
+_HELPER_CODE_RE = re.compile(r"\b(tavi_pilot_[A-Za-z0-9_-]{43})\b")
+_HELPER_CODE_PREFIX_RE = re.compile(r"\btavi_pilot_[A-Za-z0-9_-]*", flags=re.IGNORECASE)
+_AYUDANTE_CMD_RE = re.compile(
+    r"^(?:/ayudante|agregar\s+(?:a\s+un\s+|un\s+)?ayudante|"
+    r"invitar\s+(?:a\s+un\s+|un\s+)?ayudante|nuevo\s+ayudante)(?:\s+(.*))?$",
+    flags=re.IGNORECASE,
+)
 
 
 def normalize_whatsapp_markdown(text: str) -> str:
@@ -1066,9 +1074,9 @@ class WhatsAppChannelService:
 
     def _human_handoff_message(self) -> str:
         return (
-            "Atención humana de TAVI: un operador revisará tu caso. "
-            f"También puedes consultar tu panel y permisos en {self._public_base_url}/panel "
-            "o escribir 'menu' para volver a las opciones rápidas."
+            "Para recibir ayuda, consulta la información de TAVI en "
+            f"{self._public_base_url}/ficha. También puedes consultar tu panel en "
+            f"{self._public_base_url}/panel o escribir 'menu' para volver a las opciones rápidas."
         )
 
     def _synthetic_example_message(self) -> str:
@@ -1087,6 +1095,24 @@ class WhatsAppChannelService:
 
     def _dispatch_message(self, msg: InboundWhatsAppMessage) -> None:
         actor = self._resolve_linked_actor(msg.from_wa_id)
+        if msg.interactive_id is None and _HELPER_CODE_PREFIX_RE.search(msg.text):
+            if actor is None:
+                code_match = _HELPER_CODE_RE.search(msg.text)
+                self._handle_helper_code_redemption(
+                    msg.from_wa_id,
+                    code_match.group(1) if code_match is not None else "",
+                )
+                return
+            self._client.send_text(
+                to_wa_id=msg.from_wa_id,
+                body=(
+                    "Tu número ya está vinculado a un negocio en TAVI. Para probar un código de "
+                    "ayudante sin mezclar cuentas, envíalo desde otro número de WhatsApp o "
+                    f"ingrésalo en {self._public_base_url}/login."
+                ),
+                preview_url=False,
+            )
+            return
         if actor is None:
             if self._enable_self_serve_beta:
                 actor = self._provision_self_serve_beta_shop(msg.from_wa_id)
@@ -1097,15 +1123,14 @@ class WhatsAppChannelService:
                     )
                     if msg.interactive_id is None and _BETA_GREETING_RE.fullmatch(msg.text.strip()):
                         welcome_body = (
-                            "¡Bienvenido al Early Beta de TAVI! Creamos tu comercio aislado "
-                            "en PostgreSQL con 2 pedidos ejemplo de igual monto (*A17 · Ana* "
-                            "y *B18 · Luis*, anticipo *MXN 350.00*, sin dinero real).\n\n"
-                            "Prueba esto en 60 segundos:\n"
-                            "- Toca *Cobrar A17 (Ana)* para aprobar el QR en 1 toque y simular "
-                            "el abono verificado\n"
-                            "- Escribe natural: «Anota uñas de 450 con 150 de anticipo para "
-                            "Fer mañana»\n"
-                            "- Escribe «mi panel», «ver cocina» o toca *Conectar agentes* (MCP)"
+                            "Hola, soy TAVI. Te ayudo a organizar pedidos, anticipos y entregas "
+                            "desde WhatsApp.\n\n"
+                            "Preparamos dos pedidos de ejemplo: *A17 · Ana* y *B18 · Luis*. "
+                            "Es una demostración con datos sintéticos, sin dinero real.\n\n"
+                            "Puedes elegir una opción o escribirme:\n"
+                            "- ¿Qué pedido puedo preparar hoy?\n"
+                            "- ¿Cuánto falta por cobrar?\n"
+                            "- Anota un pedido para mañana"
                         )
                         self._client.send_reply_buttons(
                             to_wa_id=msg.from_wa_id,
@@ -1124,10 +1149,9 @@ class WhatsAppChannelService:
                     self._client.send_text(
                         to_wa_id=msg.from_wa_id,
                         body=(
-                            "¡Bienvenido al Early Beta de TAVI! Creamos tu comercio aislado de "
-                            "pruebas en PostgreSQL con 2 pedidos ejemplo (A17 y B18, sin dinero "
-                            "real) para que pruebes pedidos, memoria de liquidez, cobro CoDi y "
-                            "conexión MCP desde aquí."
+                            "Hola, soy TAVI. Te ayudo a organizar pedidos, anticipos y entregas. "
+                            "Preparamos dos pedidos de ejemplo (A17 y B18) para que pruebes "
+                            "el flujo con datos sintéticos y sin dinero real."
                         ),
                     )
                     self._handle_linked(msg, actor)
@@ -1179,11 +1203,11 @@ class WhatsAppChannelService:
             to_wa_id=msg.from_wa_id,
             header="TAVI · Pedidos y CoDi",
             body=(
-                "Hola, soy TAVI. Te ayudo a llevar tus pedidos y cobrar anticipos CoDi "
-                "directo a tu banco (nunca guardamos ni tocamos tu dinero).\n\n"
-                "• Anota pedidos, citas y fechas de entrega desde el chat\n"
-                "• Consulta quién te compra más y qué saldos faltan por cobrar\n"
-                "• Prepara cobros CoDi que tú siempre apruebas en tu teléfono\n\n"
+                "Hola, soy TAVI. Te ayudo a organizar pedidos, anticipos y entregas "
+                "desde WhatsApp.\n\n"
+                "• Consulta pedidos y saldos pendientes\n"
+                "• Conoce el flujo de solicitudes de cobro\n"
+                "• Prueba un ejemplo con datos sintéticos y sin dinero real\n\n"
                 "Elige una opción para empezar:"
             ),
             footer="Escribe 'conectar agentes' o 'soporte'",
@@ -1234,6 +1258,23 @@ class WhatsAppChannelService:
             return
         raw_text = msg.text.strip()
         lower = raw_text.lower()
+        if lower == "/menu":
+            lower = "menu"
+        if lower == "/pedido":
+            self._client.send_text(
+                to_wa_id=msg.from_wa_id,
+                body=(
+                    "Escribe tu pedido con sus datos. "
+                    "Por ejemplo: «pedido pastel para Ana, 800 pesos»."
+                ),
+            )
+            return
+        ayudante_match = (
+            _AYUDANTE_CMD_RE.fullmatch(raw_text) if msg.interactive_id is None else None
+        )
+        if ayudante_match is not None:
+            self._reply_onboard_helper(msg, actor, (ayudante_match.group(1) or "").strip())
+            return
         btn = msg.interactive_id
         session_hash = _person_session_key(actor.person_id)
 
@@ -1698,4 +1739,347 @@ class WhatsAppChannelService:
             session_hash=_person_session_key(actor.person_id),
             user_msg=msg.text,
             assistant_msg=reply_body,
+        )
+
+    def _handle_helper_code_redemption(self, wa_id: str, raw_code: str) -> None:
+        invalid_body = (
+            "Ese código de ayudante no es válido o ya venció (dura 1 hora y es de un solo uso). "
+            "Pide a la dueña un código nuevo con /ayudante o desde /panel."
+        )
+        if not raw_code.startswith("tavi_pilot_") or len(raw_code) != 54:
+            self._client.send_text(to_wa_id=wa_id, body=invalid_body)
+            return
+
+        code_hash = hashlib.sha256(raw_code.encode("utf-8")).hexdigest()
+        wa_hash = hash_wa_id(wa_id)
+        grant_id = f"clg_wa_hlp_{uuid.uuid4().hex[:14]}"
+        link_id = f"wal_hlp_{uuid.uuid4().hex[:14]}"
+        random_token_hash = hashlib.sha256(secrets.token_bytes(32)).hexdigest()
+
+        linked_info: tuple[str, str, str, str] | None = None
+        already_linked = False
+        with transaction(self._dsn) as conn:
+            pending = conn.execute(
+                """
+                SELECT id, shop_id, person_id FROM web_sessions
+                WHERE session_token_hash = %s
+                  AND status = 'pending'
+                  AND expires_at > clock_timestamp()
+                FOR UPDATE
+                """,
+                (code_hash,),
+            ).fetchone()
+            if pending is not None:
+                shop_id = str(pending["shop_id"])
+                person_id = str(pending["person_id"])
+                membership = conn.execute(
+                    """
+                    SELECT m.role, p.display_name, s.name AS shop_name
+                    FROM memberships m
+                    JOIN persons p ON p.id = m.person_id
+                    JOIN shops s ON s.id = m.shop_id
+                    WHERE m.shop_id = %s AND m.person_id = %s AND m.status = 'active'
+                    FOR UPDATE
+                    """,
+                    (shop_id, person_id),
+                ).fetchone()
+                if membership is not None and str(membership["role"]) == "kitchen":
+                    conn.execute(
+                        """
+                        INSERT INTO client_grants (
+                            id, shop_id, person_id, client_name, token_hash,
+                            scopes, status, expires_at
+                        )
+                        VALUES (
+                            %s, %s, %s, 'whatsapp-helper', %s,
+                            ARRAY['orders:read'], 'active', NOW() + INTERVAL '30 days'
+                        )
+                        """,
+                        (grant_id, shop_id, person_id, random_token_hash),
+                    )
+                    upserted = conn.execute(
+                        """
+                        INSERT INTO whatsapp_channel_links (
+                            id, shop_id, person_id, wa_id_hash, client_grant_id,
+                            status, revoked_at
+                        )
+                        VALUES (%s, %s, %s, %s, %s, 'active', NULL)
+                        ON CONFLICT (wa_id_hash) DO UPDATE
+                        SET shop_id = EXCLUDED.shop_id,
+                            person_id = EXCLUDED.person_id,
+                            client_grant_id = EXCLUDED.client_grant_id,
+                            status = 'active',
+                            revoked_at = NULL
+                        WHERE whatsapp_channel_links.status = 'revoked'
+                        RETURNING id
+                        """,
+                        (link_id, shop_id, person_id, wa_hash, grant_id),
+                    ).fetchone()
+                    if upserted is None:
+                        conn.execute(
+                            "DELETE FROM client_grants WHERE id = %s",
+                            (grant_id,),
+                        )
+                        already_linked = True
+                    else:
+                        consumed = conn.execute(
+                            """
+                            UPDATE web_sessions SET status = 'revoked'
+                            WHERE id = %s AND status = 'pending'
+                            RETURNING id
+                            """,
+                            (str(pending["id"]),),
+                        ).fetchone()
+                        if consumed is not None:
+                            conn.execute(
+                                """
+                                INSERT INTO audit_log (
+                                    shop_id, actor_person_id, action,
+                                    resource_type, resource_id, details_json
+                                )
+                                VALUES (
+                                    %s, %s, 'helper_whatsapp_linked',
+                                    'whatsapp_channel_link', %s, %s
+                                )
+                                """,
+                                (
+                                    shop_id,
+                                    person_id,
+                                    str(upserted["id"]),
+                                    Jsonb({"role": "kitchen"}),
+                                ),
+                            )
+                            linked_info = (
+                                shop_id,
+                                person_id,
+                                str(membership["display_name"]),
+                                str(membership["shop_name"]),
+                            )
+
+        if already_linked:
+            self._client.send_text(
+                to_wa_id=wa_id,
+                body=(
+                    "Tu número ya está vinculado a un negocio en TAVI. Para probar un código de "
+                    "ayudante sin mezclar cuentas, envíalo desde otro número de WhatsApp o "
+                    f"ingrésalo en {self._public_base_url}/login."
+                ),
+                preview_url=False,
+            )
+            return
+
+        if linked_info is None:
+            self._client.send_text(to_wa_id=wa_id, body=invalid_body)
+            return
+
+        shop_id, person_id, display_name, shop_name = linked_info
+        self.register_helper_notify_target(shop_id=shop_id, person_id=person_id, wa_id=wa_id)
+        self._client.send_text(
+            to_wa_id=wa_id,
+            body=(
+                f"Listo, {display_name}: quedaste vinculado como ayudante de solo lectura en "
+                f"*{shop_name}*.\n"
+                "Solo verás tus pedidos asignados y recibirás avisos cuando un anticipo quede "
+                "confirmado (sin acceso a saldos, banco ni datos de clientes)."
+            ),
+        )
+        helper_actor = ActorContext(
+            person_id=person_id,
+            shop_id=shop_id,
+            role="kitchen",
+            client_id=grant_id,
+            scopes=frozenset({"orders:read"}),
+        )
+        self._reply_order_list(wa_id, helper_actor)
+
+    def _reply_onboard_helper(
+        self,
+        msg: InboundWhatsAppMessage,
+        actor: ActorContext,
+        args_raw: str,
+    ) -> None:
+        if actor.role != "owner":
+            self._client.send_text(
+                to_wa_id=msg.from_wa_id,
+                body="Solo la dueña puede agregar o dar de baja ayudantes.",
+            )
+            return
+
+        panel_url = self._build_owner_web_url(actor, "/panel")
+        if not args_raw:
+            self._client.send_text(
+                to_wa_id=msg.from_wa_id,
+                body=(
+                    "Para sumar a un ayudante (solo lectura en Vista Cocina, sin acceso a tu "
+                    "banco ni saldos):\n\n"
+                    "- Desde aquí escribe: /ayudante Beto (o /ayudante Beto A17 para asignarle "
+                    "un folio específico)\n"
+                    f"- O gestiónalo desde tu panel web: {panel_url}\n\n"
+                    "TAVI genera un código único de 1 hora que tu ayudante puede reenviar a este "
+                    "WhatsApp o ingresar en /login."
+                ),
+                preview_url=False,
+            )
+            return
+
+        if detect_sensitive_pii(args_raw) is not None:
+            self._client.send_text(
+                to_wa_id=msg.from_wa_id,
+                body=(
+                    "Por seguridad no escribas teléfonos, CLABEs ni datos bancarios para dar de "
+                    "alta a un ayudante. Solo escribe su nombre (por ejemplo: /ayudante Beto)."
+                ),
+            )
+            return
+
+        person_id = f"hlp_{uuid.uuid4().hex[:14]}"
+        membership_id = f"mem_{uuid.uuid4().hex[:16]}"
+        access_code = f"tavi_pilot_{secrets.token_urlsafe(32)}"
+        session_id = f"web_{uuid.uuid4().hex[:16]}"
+        csrf_token = secrets.token_urlsafe(24)
+        code_hash = hashlib.sha256(access_code.encode("utf-8")).hexdigest()
+
+        clean_name = ""
+        assigned_ref: str | None = None
+        validation_error: str | None = None
+        denied = False
+
+        with transaction(self._dsn) as conn:
+            owner_mem = conn.execute(
+                """
+                SELECT role, status FROM memberships
+                WHERE shop_id = %s AND person_id = %s
+                FOR UPDATE
+                """,
+                (actor.shop_id, actor.person_id),
+            ).fetchone()
+            if (
+                owner_mem is None
+                or str(owner_mem["role"]) != "owner"
+                or str(owner_mem["status"]) != "active"
+            ):
+                denied = True
+            else:
+                shop_orders = conn.execute(
+                    """
+                    SELECT id, reference FROM orders
+                    WHERE shop_id = %s
+                    ORDER BY ready_to_prepare ASC, created_at ASC
+                    """,
+                    (actor.shop_id,),
+                ).fetchall()
+                orders_by_ref = {
+                    str(r["reference"]).strip().upper(): (str(r["id"]), str(r["reference"]))
+                    for r in shop_orders
+                }
+                tokens = args_raw.split()
+                assigned_order_id: str | None = None
+                if len(tokens) >= 2 and tokens[-1].upper() in orders_by_ref:
+                    assigned_order_id, assigned_ref = orders_by_ref[tokens[-1].upper()]
+                    clean_name = " ".join(tokens[:-1]).strip()
+                else:
+                    clean_name = args_raw.strip()
+                    if shop_orders:
+                        assigned_order_id = str(shop_orders[0]["id"])
+                        assigned_ref = str(shop_orders[0]["reference"])
+
+                if len(clean_name) < 2 or len(clean_name) > 80:
+                    validation_error = (
+                        "El nombre del ayudante debe tener entre 2 y 80 caracteres. "
+                        "Ejemplo: /ayudante Beto"
+                    )
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO persons (id, external_issuer, external_sub, display_name)
+                        VALUES (%s, 'https://tavi.local/helpers', %s, %s)
+                        """,
+                        (person_id, f"helper-{person_id}", clean_name),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO memberships (id, shop_id, person_id, role, status)
+                        VALUES (%s, %s, %s, 'kitchen', 'active')
+                        """,
+                        (membership_id, actor.shop_id, person_id),
+                    )
+                    if assigned_order_id is not None:
+                        conn.execute(
+                            """
+                            INSERT INTO order_assignments (shop_id, order_id, person_id)
+                            VALUES (%s, %s, %s)
+                            ON CONFLICT DO NOTHING
+                            """,
+                            (actor.shop_id, assigned_order_id, person_id),
+                        )
+                    conn.execute(
+                        """
+                        INSERT INTO web_sessions (
+                            id, person_id, shop_id, session_token_hash,
+                            csrf_token, status, expires_at
+                        )
+                        VALUES (%s, %s, %s, %s, %s, 'pending', NOW() + INTERVAL '1 hour')
+                        """,
+                        (session_id, person_id, actor.shop_id, code_hash, csrf_token),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO audit_log (
+                            shop_id, actor_person_id, action,
+                            resource_type, resource_id, details_json
+                        )
+                        VALUES (%s, %s, 'helper_onboarded', 'person', %s, %s)
+                        """,
+                        (
+                            actor.shop_id,
+                            actor.person_id,
+                            person_id,
+                            Jsonb(
+                                {
+                                    "role": "kitchen",
+                                    "assigned_reference": assigned_ref,
+                                    "channel": "whatsapp",
+                                }
+                            ),
+                        ),
+                    )
+
+        if denied:
+            self._client.send_text(
+                to_wa_id=msg.from_wa_id,
+                body="Solo la dueña puede agregar o dar de baja ayudantes.",
+            )
+            return
+        if validation_error is not None:
+            self._client.send_text(to_wa_id=msg.from_wa_id, body=validation_error)
+            return
+
+        assigned_part = f" (folio {assigned_ref})" if assigned_ref else ""
+        owner_bubble = (
+            f"Listo: registré a *{clean_name}* como ayudante de solo lectura{assigned_part}.\n"
+            "No verá tu banco, saldos ni datos de clientes; puedes darlo de baja cuando quieras "
+            f"en {panel_url}.\n\n"
+            f"Reenvía *solo el siguiente mensaje* a {clean_name} "
+            "(código válido por 1 hora, de un solo uso):"
+        )
+        forwardable_bubble = (
+            f"Te invitaron como ayudante en TAVI (solo pedidos asignados{assigned_part}).\n"
+            "Envía este código a este mismo WhatsApp de TAVI o ingrésalo en "
+            f"{self._public_base_url}/login:\n\n"
+            f"{access_code}"
+        )
+        self._client.send_text(to_wa_id=msg.from_wa_id, body=owner_bubble, preview_url=False)
+        self._client.send_text(
+            to_wa_id=msg.from_wa_id,
+            body=forwardable_bubble,
+            preview_url=False,
+        )
+        self._save_session_turn(
+            shop_id=actor.shop_id,
+            session_hash=_person_session_key(actor.person_id),
+            user_msg=msg.text,
+            assistant_msg=(
+                f"Registré a {clean_name} como ayudante de solo lectura{assigned_part} y emití "
+                "un código único de 1 hora (no guardado en historial)."
+            ),
         )

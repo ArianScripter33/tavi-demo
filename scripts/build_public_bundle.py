@@ -32,43 +32,160 @@ PUBLIC_INCLUDE_PATHS: tuple[str, ...] = (
 PRIVATE_PATH_NAMES = frozenset({"research", "outputs", ".private", ".git", "secrets", "work"})
 PRIVATE_SUFFIXES = frozenset({".key", ".pem", ".p12", ".pfx"})
 
-PUBLIC_README = """# TAVI · Coordinación verificable de pedidos y anticipos CoDi
-
-**Capa no custodial** para coordinar pedidos, emitir solicitudes CoDi vía Pey, verificar abonos
-por Standard Webhooks y consulta API, y exponer estados auditados por rol desde web móvil, REST
-y MCP privado.
-
-## Arranque local rápido
-
-```sh
-uv sync --locked --group dev
-uv run ruff check . && uv run mypy src tests && uv run lint-imports && uv run pytest -q
-```
-
-## Levantar el servidor REST + Web + MCP Streamable HTTP (`/mcp`)
-
-Usa una base de evaluación nueva con datos ficticios. PostgreSQL 17 debe estar disponible.
-
-```sh
-createdb -h 127.0.0.1 tavi_evaluation
-export TAVI_DATABASE_URL="postgresql://127.0.0.1:5432/tavi_evaluation"
-export TAVI_PUBLIC_BASE_URL="http://127.0.0.1:8012"
-export TAVI_PORT=8012
-export TAVI_ENABLE_DEMO_LOGIN=true
-uv run tavi-demo-seed
-uv run tavi-server
-```
-
-- Ficha para agentes: `GET /ficha` y `GET /.well-known/tavi-agent.json`
-- Demostración interactiva con datos ficticios: `GET /simulador`
-- Acceso de evaluación con una base de prueba sin credenciales de Pey: `GET /login`
-- Servidor MCP remoto (Streamable HTTP): `POST /mcp`
-- Servidor MCP local (`stdio`): `uv run tavi-mcp`
-
-Consultar `docs/ENTREGA_PUBLICA.md`, `docs/EVALUACION_SIMULA.md`,
-`docs/INVESTIGACION_Y_DECISIONES.md` y `docs/CONTRACT.md` para instrucciones completas de
-evaluación, evidencia empírica TAVI-Simula y trazabilidad de diseño.
-"""
+PUBLIC_README = (
+    "# TAVI · Coordinación verificable de pedidos, anticipos CoDi y permisos por rol\n\n"
+    "> **TAVI no busca ser otro bot, sino la herramienta que usan.**\n"
+    "> **Capa no custodial** sobre CoDi (vía Pey) y PostgreSQL 17 para microempresas que venden\n"
+    "> por WhatsApp, cobran anticipos y coordinan equipo — con entrada cero fricción por chat o\n"
+    "> web y servidor **MCP privado (`POST /mcp`, 4 herramientas cerradas)** para conectar\n"
+    "> cualquier agente compatible buscando desacoplarnos de costos de inferencia desde el\n"
+    "> inicio.\n\n"
+    "---\n\n"
+    "## 1. Enlaces rápidos para el jurado\n\n"
+    "| Recurso | URL / Ruta | Qué permite comprobar |\n"
+    "| --- | --- | --- |\n"
+    "| **Demo web pública (sin registro)** | https://tavi-demo.onrender.com | "
+    "Portada interactiva, flujo de pedidos ficticios `A17` / `B18` y separación Dueña vs. "
+    "Cocina. |\n"
+    "| **Recorrido guiado (0 clics de login)** | https://tavi-demo.onrender.com/demo | "
+    "Explicación paso a paso del conflicto *«¿Chocolate o vainilla?»* y el flujo no custodial. |\n"
+    "| **Acceso por roles y código de ayudante** | https://tavi-demo.onrender.com/login | "
+    "Entrar como **Dueña**, **Cocina**, o canjear un código `tavi_pilot_...` de 1 solo uso "
+    "(`POST /login/helper-code`). |\n"
+    "| **Ficha auditable para agentes (MCP)** | https://tavi-demo.onrender.com/ficha | "
+    "Contrato cerrado de 4 herramientas MCP, manifiesto `/.well-known/tavi-agent.json` y "
+    "revocación individual. |\n"
+    "| **Evidencia y verificación** | https://tavi-demo.onrender.com/evidencia | "
+    "Resumen de pruebas, TLA+/TLC, TAVI-Simula y prueba real con Pey (`MXN 0.01`). |\n"
+    "| **Privacidad y postura LFPDPPP** | https://tavi-demo.onrender.com/privacidad | "
+    "Política de minimización Día 0: cero almacenamiento de teléfonos crudos, CLABEs ni "
+    "tarjetas. |\n\n"
+    "### Videos del proyecto\n\n"
+    "- **Demo técnica oficial (`<= 3 min`):** publicada en la entrega oficial del portal "
+    "`pey.build` *(agregar enlace público de Drive/YouTube al publicar la entrega).*\n"
+    "- **Pieza comercial conceptual (`45 s`):** disponible como material complementario en enlace "
+    "de Drive/YouTube aparte *(no sustituye la demo técnica verificada).*\n\n"
+    "---\n\n"
+    "## 2. Qué está comprobado en producción vs. demo sintética\n\n"
+    "TAVI separa explícitamente la evidencia en vivo del entorno público de evaluación:\n\n"
+    "| Superficie | Estado verificado | Alcance y límites |\n"
+    "| --- | --- | --- |\n"
+    "| **CoDi QR vía Pey (`POST /codi/qr`)** | **Liquidado E2E en producción** (`13 dic 2026`) | "
+    "Prueba real por **`MXN 0.01`** (folio `A17`, cuenta de pruebas autorizada por escrito por "
+    "soporte Pey el `11 dic`): aprobación humana → emisión QR → pago bancario → conciliación "
+    "automática → aviso en WhatsApp y saldo pendiente `MXN 0.01`. |\n"
+    "| **CoDi Push vía Pey (`POST /codi/pn`)** | **Integración de endpoint verificada** "
+    "(`12 dic 2026`) | Solicitud entregada a la app bancaria para `B18`; el banco no completó la "
+    "operación y TAVI mantuvo `B18` en estado **pendiente** (demostrando que emitir una "
+    "solicitud nunca equivale a acreditar un pago). |\n"
+    "| **Demo pública (`tavi-demo.onrender.com`) y WhatsApp Early Beta** | "
+    "**Datos 100% sintéticos** | Entorno aislado (`obrador-A` y comercios efímeros `beta-*`) "
+    "sin credenciales productivas de Pey y **cero dinero real**. |\n\n"
+    "---\n\n"
+    "## 3. Arquitectura no custodial y núcleo MCP desacoplado\n\n"
+    "1. **Sin custodia ni débitos automáticos:** TAVI nunca toca saldos, nunca almacena "
+    "contraseñas bancarias, OTPs, NIPs ni tarjetas, y un LLM **jamás** tiene autoridad para "
+    "emitir cobros o cambiar estados de pago. Cada cobro exige confirmación humana explícita en "
+    "`/approve/{request_id}` (con firma CSRF + revisión optimista `If-Match`) y autorización "
+    "bancaria final del cliente.\n"
+    "2. **Aislamiento estricto por rol (`owner` vs. `kitchen`) y por comercio (`shop_id`):**\n"
+    "   - **Dueña (`owner`):** registra pedidos, revisa saldos y liquidez, prepara solicitudes "
+    "de cobro CoDi, administra agentes MCP y da de alta/baja ayudantes (desde `/panel` o con "
+    "**`/ayudante Nombre [Folio]`** en WhatsApp).\n"
+    "   - **Ayudante / Cocina (`kitchen`):** accede únicamente a sus folios asignados (folio, "
+    "producto y estado verificado `ready_to_prepare`), sin ver nombres de clientes, montos, "
+    "saldos ni cuenta bancaria, y recibe rechazo `403` ante cualquier intento de cobro. Puede "
+    "vincularse canjeando su código único `tavi_pilot_...` (TTL `1 h`, un solo uso) en `/login` "
+    "o reenviándolo directamente al WhatsApp de TAVI.\n"
+    "3. **Dos carriles sobre el mismo núcleo PostgreSQL 17:**\n"
+    "   - **Entrada cero fricción (microPYME):** operación por texto o notas de voz en WhatsApp "
+    "(`/menu`, `/pedido`, `/ayudante`, transcripción efímera en RAM con `gemini-transcribe-1`) "
+    "y web móvil.\n"
+    "   - **Interoperabilidad abierta (`POST /mcp` y `tavi-mcp` stdio):** 4 herramientas "
+    "cerradas (`create_order`, `list_orders`, `get_payment_status`, `prepare_payment_request`) "
+    "con `client_token` revocable individualmente por asistente, permitiendo conectar clientes "
+    "externos (Claude Code, Codex u otros agentes compatibles) buscando desacoplarnos de costos "
+    "de inferencia desde el inicio.\n\n"
+    "---\n\n"
+    "## 4. Verificación formal, pruebas y seguridad Día 0\n\n"
+    "| Dimensión | Evidencia reproducible en este repositorio |\n"
+    "| --- | --- |\n"
+    "| **Suite automatizada (PostgreSQL 17 real)** | **`165` pruebas** (`uv run pytest -q`): "
+    "contratos, concurrencia optimista, idempotencia de webhooks, recuperación ante caídas, "
+    "aislamiento cross-tenant/rol, WhatsApp Cloud API y MCP Streamable HTTP. |\n"
+    "| **Verificación formal TLA+/TLC** | **`2,448` estados verificados, `0` deadlocks y `0` "
+    "errores** sobre invariantes de edición concurrente y pagos "
+    "([`specs/formal/pedidos/report.md`](specs/formal/pedidos/report.md)). |\n"
+    "| **Fronteras de importación mecánicas** | **`6/6` contratos `import-linter`** "
+    "(`.importlinter`): impide que `tavi.mcp`, `tavi.web.kitchen`, `tavi.whatsapp` o "
+    "`tavi.domain` importen credenciales Pey, emisión o conciliación. |\n"
+    "| **Evaluación adversarial `TAVI-Simula` v2** | **`12/12` (`100%` puntual; IC 95% Wilson "
+    "`75.7%-100.0%`, muestra sintética)** en verticales inéditas con `100%` seguridad no "
+    "custodial y `0` fugas cross-tenant "
+    "([`docs/EVALUACION_SIMULA.md`](docs/EVALUACION_SIMULA.md)). |\n"
+    "| **Privacidad Día 0 (LFPDPPP)** | Cero persistencia de teléfonos crudos (solo `SHA-256`), "
+    "cero CLABEs/tarjetas en chat o BD, bloqueo preventivo de PII sensible, limitador de tasa "
+    "por hash en WhatsApp y redacción estricta en logs "
+    "([`docs/SEGURIDAD_Y_DATOS.md`](docs/SEGURIDAD_Y_DATOS.md)). |\n\n"
+    "---\n\n"
+    "## 5. Arranque local y verificación reproducible\n\n"
+    "Requisitos: **Python 3.12+**, [`uv`](https://docs.astral.sh/uv/) y **PostgreSQL 17** "
+    "(`initdb` / `pg_ctl` en `PATH` para la suite efímera).\n\n"
+    "```sh\n"
+    "# 1. Instalar dependencias exactas del lockfile\n"
+    "uv sync --locked --group dev\n\n"
+    "# 2. Correr todas las puertas de calidad (lint, tipos estrictos, fronteras y 165 pruebas)\n"
+    "uv run ruff check .\n"
+    "uv run mypy src tests scripts\n"
+    "uv run lint-imports\n"
+    "uv run pytest -q\n"
+    "```\n\n"
+    "### Levantar servidor local (REST + Web + WhatsApp + MCP `/mcp`)\n\n"
+    "Usa una base de evaluación nueva con datos ficticios (sin credenciales de Pey ni dinero "
+    "real):\n\n"
+    "```sh\n"
+    "createdb -h 127.0.0.1 tavi_evaluation\n"
+    'export TAVI_DATABASE_URL="postgresql://127.0.0.1:5432/tavi_evaluation"\n'
+    'export TAVI_PUBLIC_BASE_URL="http://127.0.0.1:8012"\n'
+    "export TAVI_PORT=8012\n"
+    "export TAVI_ENABLE_DEMO_LOGIN=true\n"
+    "uv run tavi-demo-seed\n"
+    "uv run tavi-server\n"
+    "```\n\n"
+    "- Portada y simulador interactivo: `GET /` y `GET /simulador`\n"
+    "- Login de evaluación y canje de código de ayudante: `GET /login` (`POST /login/demo`, "
+    "`POST /login/helper-code`)\n"
+    "- Descubrimiento MCP: `GET /ficha` y `GET /.well-known/tavi-agent.json`\n"
+    "- Servidor MCP remoto (Streamable HTTP): `POST /mcp` · Servidor MCP local (`stdio`): "
+    "`uv run tavi-mcp`\n\n"
+    "---\n\n"
+    "## 6. Documentación pública incluida\n\n"
+    "| Documento | Contenido |\n"
+    "| --- | --- |\n"
+    "| [`docs/ENTREGA_PUBLICA.md`](docs/ENTREGA_PUBLICA.md) | Guía paso a paso de evaluación "
+    "para el jurado (web, MCP, WhatsApp y verificación). |\n"
+    "| [`docs/CONTRACT.md`](docs/CONTRACT.md) | Contrato de estados, invariantes financieros, "
+    "idempotencia y escenarios C1-C6. |\n"
+    "| [`docs/MVP.md`](docs/MVP.md) | Alcance técnico seguro del MVP y separación entre "
+    "solicitud de cobro y liquidación. |\n"
+    "| [`docs/SEGURIDAD_Y_DATOS.md`](docs/SEGURIDAD_Y_DATOS.md) | Modelo de amenazas, postura "
+    "zero-storage (LFPDPPP), criptografía y revocación. |\n"
+    "| [`docs/EVALUACION_SIMULA.md`](docs/EVALUACION_SIMULA.md) | Metodología y resultados "
+    "empíricos de `TAVI-Simula` (descubrimiento de edge cases y holdout). |\n"
+    "| [`docs/INVESTIGACION_Y_DECISIONES.md`](docs/INVESTIGACION_Y_DECISIONES.md) | Evidencia "
+    "documental de mercado (Banxico, INEGI, DENUE), sustitutos y criterios de falsación. |\n"
+    "| [`specs/formal/pedidos/report.md`](specs/formal/pedidos/report.md) | Especificación TLA+ "
+    "y reporte completo de model checking en TLC. |\n\n"
+    "---\n\n"
+    "## 7. Autoría y transparencia sobre uso de IA\n\n"
+    "- **Participante individual:** Arian Pedroza Celis (arquitectura de producto, diseño de "
+    "seguridad, integración Pey/WhatsApp/MCP, pruebas productivas y validación integral).\n"
+    "- **Uso de IA en desarrollo:** se emplearon herramientas de investigación profunda y "
+    "asistencia de ingeniería con IA (Gemini Deep Research, agentes de código y síntesis de voz "
+    "para la demo) bajo dirección, revisión línea a línea, verificación formal TLA+ y pruebas "
+    "automatizadas del autor. Matrices de falsación y fuentes primarias verificables disponibles "
+    "bajo solicitud al jurado.\n"
+)
 
 
 def _manifest_sources(repo_root: Path) -> list[Path]:
