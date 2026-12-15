@@ -51,7 +51,20 @@ TAVI separa explícitamente la evidencia en vivo del entorno público de evaluac
 
 ---
 
-## 4. Verificación formal, pruebas y seguridad Día 0
+## 4. Mercado objetivo, sensibilidad de impacto en CoDi y tesis de escala
+
+La pastelería de la demostración es únicamente un ejemplo narrativo del dolor operativo (anticipo previo, comprobantes ambiguos y coordinación entre quien cobra y quien ejecuta). La tesis de TAVI es multisectorial para microempresas en México (`5.38M` de locales de `0-5` personas, `73.9%` sin sistema contable; INEGI CE 2024):
+
+- **Nichos de alta densidad (`> 660,000` locales DENUE `05/2026`, `< 3%` con web):** salones de uñas y belleza (`296,918`), reposterías y alimentos sobre pedido (subconjunto de `189,749`), talleres mecánicos y técnicos a domicilio (`98,052`) y consultorios e independientes (`76,032`), además de florerías y estéticas caninas.
+- **Escenario aritmético de impacto sobre CoDi *(ilustrativo, no proyección comercial)*:** frente a las `4.4M` de operaciones nacionales de CoDi en 2025 (Banxico), activar apenas **`1.5%`** de esos 4 giros (**`10,000` comercios** realizando `20` cobros CoDi/mes de `MXN 800` promedio) equivaldría a **`2.4 millones` de operaciones CoDi al año** (**`~54.5%`** de todo el volumen nacional de CoDi 2025) y un ahorro estimado de **`MXN 76.8M-134.4M/año`** frente a links de pago de `4%-7%`. El sustituto rival base (`SPEI` manual `0%`) y los límites empíricos están documentados en [`docs/INVESTIGACION_Y_DECISIONES.md`](docs/INVESTIGACION_Y_DECISIONES.md).
+- **Hipótesis de descubrimiento, escala y financiamiento (por validar en campo):**
+  1. **Descubrir:** trabajo de campo, Reels/TikToks y pauta segmentada por giro sobre WhatsApp para medir con datos en qué workflows se repite el uso sin ayuda.
+  2. **Acelerar:** programa de referidos verificados (incentivo activado únicamente tras cobro CoDi real liquidado de terceros, anti-fraude por diseño) aplicado solo en los perfiles que demuestren retención real.
+  3. **Financiar:** validar con datos si el modelo óptimo es suscripción por equipo/permisos o distribución cofinanciada con neobancos, fintechs y plataformas interesadas en activar volumen CoDi.
+
+---
+
+## 5. Verificación formal, pruebas y seguridad Día 0
 
 | Dimensión | Evidencia reproducible en este repositorio |
 | --- | --- |
@@ -63,7 +76,7 @@ TAVI separa explícitamente la evidencia en vivo del entorno público de evaluac
 
 ---
 
-## 5. Arranque local y verificación reproducible
+## 6. Arranque local y verificación reproducible
 
 Requisitos: **Python 3.12+**, [`uv`](https://docs.astral.sh/uv/) y **PostgreSQL 17** (`initdb` / `pg_ctl` en `PATH` para la suite efímera).
 
@@ -99,7 +112,7 @@ uv run tavi-server
 
 ---
 
-## 6. Documentación pública incluida
+## 7. Documentación pública incluida
 
 | Documento | Contenido |
 | --- | --- |
@@ -113,7 +126,7 @@ uv run tavi-server
 
 ---
 
-## 7. Autoría y transparencia sobre uso de IA
+## 8. Autoría y transparencia sobre uso de IA
 
 - **Participante individual:** Arian Pedroza Celis (arquitectura de producto, diseño de seguridad, integración Pey/WhatsApp/MCP, pruebas productivas y validación integral).
 - **Uso de IA en desarrollo:** se emplearon herramientas de investigación profunda y asistencia de ingeniería con IA (Gemini Deep Research, agentes de código y síntesis de voz para la demo) bajo dirección, revisión línea a línea, verificación formal TLA+ y pruebas automatizadas del autor. Matrices de falsación y fuentes primarias verificables disponibles bajo solicitud al jurado.
