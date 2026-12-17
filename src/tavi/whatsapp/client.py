@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
 
-from tavi.domain.errors import ValidationError
+from tavi.domain.errors import TransientProviderError, ValidationError
 from tavi.whatsapp.config import WhatsAppCloudConfig
 from tavi.whatsapp.webhook import normalize_wa_id
 
@@ -125,17 +128,36 @@ class WhatsAppCloudClient:
         self._config = config
         self._transport = transport
         self._resolved_recipients: dict[str, str] = {}
+        self._recipients_lock = threading.Lock()
+        self._local = threading.local()
+
+    @contextmanager
+    def raise_on_transient_error(self) -> Iterator[None]:
+        """Raise TransientProviderError on transient Meta outbound failures in this thread."""
+        prev = bool(getattr(self._local, "raise_on_transient", False))
+        self._local.raise_on_transient = True
+        try:
+            yield
+        finally:
+            self._local.raise_on_transient = prev
+
+    def _should_raise_transient(self, *, best_effort: bool) -> bool:
+        return not best_effort and bool(getattr(self._local, "raise_on_transient", False))
 
     def _post_message(
         self,
         payload: dict[str, Any],
         *,
         _allow_mx_retry: bool = True,
+        _best_effort: bool = False,
     ) -> WhatsAppOutboundResult:
         raw_to_initial = payload.get("to")
-        if isinstance(raw_to_initial, str) and raw_to_initial in self._resolved_recipients:
-            payload = {**payload, "to": self._resolved_recipients[raw_to_initial]}
-            _allow_mx_retry = False
+        if isinstance(raw_to_initial, str):
+            with self._recipients_lock:
+                cached_to = self._resolved_recipients.get(raw_to_initial)
+            if cached_to is not None:
+                payload = {**payload, "to": cached_to}
+                _allow_mx_retry = False
         endpoint = f"/{self._config.graph_api_version}/{self._config.phone_number_id}/messages"
         headers = {
             "Authorization": f"Bearer {self._config.access_token}",
@@ -156,6 +178,10 @@ class WhatsAppCloudClient:
             try:
                 response = client.post(endpoint, json=payload, headers=headers)
             except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+                if self._should_raise_transient(best_effort=_best_effort):
+                    raise TransientProviderError(
+                        f"whatsapp_outbound_{type(exc).__name__}"
+                    ) from exc
                 return WhatsAppOutboundResult(ok=False, error=type(exc).__name__)
 
         if 200 <= response.status_code < 300:
@@ -182,9 +208,11 @@ class WhatsAppCloudClient:
                     retry_res = self._post_message(
                         {**payload, "to": fallback_to},
                         _allow_mx_retry=False,
+                        _best_effort=_best_effort,
                     )
                     if retry_res.ok:
-                        self._resolved_recipients[raw_to] = fallback_to
+                        with self._recipients_lock:
+                            self._resolved_recipients[raw_to] = fallback_to
                     return retry_res
 
         meta_code, meta_subcode = _extract_meta_error_codes(response)
@@ -194,6 +222,10 @@ class WhatsAppCloudClient:
             meta_code,
             meta_subcode,
         )
+        if response.status_code in {429, 500, 502, 503, 504} and self._should_raise_transient(
+            best_effort=_best_effort
+        ):
+            raise TransientProviderError(f"whatsapp_outbound_http_{response.status_code}")
         return WhatsAppOutboundResult(
             ok=False,
             status_code=response.status_code,
@@ -211,7 +243,7 @@ class WhatsAppCloudClient:
             "message_id": cleaned_id,
             "typing_indicator": {"type": "text"},
         }
-        return self._post_message(payload, _allow_mx_retry=False)
+        return self._post_message(payload, _allow_mx_retry=False, _best_effort=True)
 
     def send_text(
         self,

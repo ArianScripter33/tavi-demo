@@ -27,6 +27,7 @@ from tavi.web.mcp_runtime import build_mcp_http_app
 from tavi.web.security import http_origin
 from tavi.web.ui import build_static_assets_router
 from tavi.web.whatsapp.routes import build_whatsapp_router
+from tavi.whatsapp.runner import run_whatsapp_inbox
 from tavi.whatsapp.service import WhatsAppChannelService
 
 
@@ -90,19 +91,33 @@ def create_app(
             public_base_url=public_base_url,
         )
 
+    whatsapp_wakeup: asyncio.Event | None = None
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        nonlocal whatsapp_wakeup
         async with AsyncExitStack() as stack:
             if mcp_server is not None:
                 await stack.enter_async_context(mcp_server.session_manager.run())
             stopping = asyncio.Event()
+            if whatsapp_service is not None:
+                whatsapp_wakeup = asyncio.Event()
             tasks = await stack.enter_async_context(asyncio.TaskGroup())
             for worker in (workers_by_binding or {}).values():
                 tasks.create_task(run_inbox(worker, stopping))
+            if whatsapp_service is not None:
+                tasks.create_task(
+                    run_whatsapp_inbox(
+                        whatsapp_service,
+                        stopping,
+                        wakeup=whatsapp_wakeup,
+                    )
+                )
             try:
                 yield
             finally:
                 stopping.set()
+                whatsapp_wakeup = None
 
     app = FastAPI(title="TAVI", version="0.1.0", lifespan=lifespan)
 
@@ -184,10 +199,15 @@ def create_app(
         )
     )
     app.include_router(build_static_assets_router())
+    def _notify_whatsapp_enqueued() -> None:
+        if whatsapp_wakeup is not None:
+            whatsapp_wakeup.set()
+
     app.include_router(
         build_whatsapp_router(
             identity,
             whatsapp_service=whatsapp_service,
+            on_enqueued=_notify_whatsapp_enqueued if whatsapp_service is not None else None,
         )
     )
     if mcp_http_app is not None:
