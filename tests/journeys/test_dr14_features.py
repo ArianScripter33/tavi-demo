@@ -1176,6 +1176,7 @@ def test_whatsapp_session_memory_media_footer_cache_and_approve_html_recovery(ds
         ).encode("utf-8")
         sig = "sha256=" + hmac.new(wa_app_val.encode("utf-8"), raw, hashlib.sha256).hexdigest()
         wa_service.handle_webhook(raw_body=raw, signature_header=sig)
+        wa_service.process_pending_inbox()
 
     # 1. Compound message saves business vertical ("consultoria") AND sends 2 MCP bubbles.
     _deliver(
@@ -2001,6 +2002,7 @@ def test_formatted_pii_guard_memory_injection_resistance_and_mx521_revoke_wipe(
     ).encode("utf-8")
     sig = "sha256=" + hmac.new(wa_app_val.encode("utf-8"), raw_msg, hashlib.sha256).hexdigest()
     wa_service.handle_webhook(raw_body=raw_msg, signature_header=sig)
+    wa_service.process_pending_inbox()
 
     with open_connection(dsn) as conn:
         before_cnt = int(
@@ -2133,6 +2135,7 @@ def test_self_serve_whatsapp_early_beta_isolation_privacy_and_sandbox_guard(dsn:
         ).encode("utf-8")
         sig = "sha256=" + hmac.new(wa_app_val.encode("utf-8"), raw, hashlib.sha256).hexdigest()
         wa_service.handle_webhook(raw_body=raw, signature_header=sig)
+        wa_service.process_pending_inbox()
 
     # Judge 1 & Judge 2 arrive with unknown numbers -> each gets an isolated beta-* shop.
     _deliver("5215500000011", "wamid.j1.1", "Hola")

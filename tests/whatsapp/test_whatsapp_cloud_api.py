@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -52,6 +53,36 @@ def dsn(pg_cluster: EphemeralPostgres) -> str:
 def _sign_meta_payload(raw_body: bytes, signing_key: str = _TEST_APP_KEY) -> str:
     digest = hmac.new(signing_key.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
     return f"sha256={digest}"
+
+
+def _wait_for_inbox_drained(dsn: str, *, timeout_seconds: float = 10.0) -> None:
+    """Wait until the FastAPI lifespan WhatsApp worker drains pending/processing rows."""
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        with open_connection(dsn) as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS c
+                FROM whatsapp_webhook_inbox
+                WHERE status IN ('pending', 'processing')
+                """
+            ).fetchone()
+        if row is not None and int(row["c"]) == 0:
+            return
+        time.sleep(0.01)
+    raise AssertionError("Timed out waiting for whatsapp_webhook_inbox to drain")
+
+
+def _ingest_and_drain(
+    service: WhatsAppChannelService,
+    *,
+    raw_body: bytes,
+    signature_header: str | None = None,
+) -> dict[str, Any]:
+    sig = _sign_meta_payload(raw_body) if signature_header is None else signature_header
+    result = service.handle_webhook(raw_body=raw_body, signature_header=sig)
+    service.process_pending_inbox()
+    return result
 
 
 def _build_text_webhook(
@@ -289,6 +320,7 @@ def test_unlinked_onboarding_buttons_example_mcp_prompt_and_human_handoff(dsn: s
         )
         assert r1.status_code == 200
         assert r1.json() == {"status": "ok", "processed": 1, "duplicates": 0}
+        _wait_for_inbox_drained(dsn)
         assert len(sent) == 1
         assert sent[0]["type"] == "interactive"
         buttons = sent[0]["interactive"]["action"]["buttons"]
@@ -311,6 +343,7 @@ def test_unlinked_onboarding_buttons_example_mcp_prompt_and_human_handoff(dsn: s
             ).status_code
             == 200
         )
+        _wait_for_inbox_drained(dsn)
         assert "Ejemplo · datos sintéticos" in sent[1]["text"]["body"]
         assert "MXN 350.00" in sent[1]["text"]["body"]
         assert "https://tavi.example.mx/demo" in sent[1]["text"]["body"]
@@ -330,6 +363,7 @@ def test_unlinked_onboarding_buttons_example_mcp_prompt_and_human_handoff(dsn: s
             ).status_code
             == 200
         )
+        _wait_for_inbox_drained(dsn)
         mcp_intro = sent[2]["text"]["body"]
         mcp_body = sent[3]["text"]["body"]
         assert "Muse" in mcp_intro
@@ -353,6 +387,7 @@ def test_unlinked_onboarding_buttons_example_mcp_prompt_and_human_handoff(dsn: s
             ).status_code
             == 200
         )
+        _wait_for_inbox_drained(dsn)
         assert "https://tavi.example.mx/ficha" in sent[4]["text"]["body"]
     assert "un operador revisará" not in sent[4]["text"]["body"]
 
@@ -373,6 +408,7 @@ def test_wamid_idempotency_and_status_only_webhook(dsn: str) -> None:
         assert first.json() == {"status": "ok", "processed": 1, "duplicates": 0}
         assert second.status_code == 200
         assert second.json() == {"status": "duplicate", "processed": 0, "duplicates": 1}
+        _wait_for_inbox_drained(dsn)
         assert len(sent) == 1
 
         status_only = json.dumps(
@@ -474,6 +510,7 @@ def test_linked_owner_order_and_request_without_auto_approval_plus_kitchen_isola
             ).status_code
             == 200
         )
+        _wait_for_inbox_drained(dsn)
         assert "C19" in sent[-1]["text"]["body"]
         assert "MXN 400.00" in sent[-1]["text"]["body"]
 
@@ -491,6 +528,7 @@ def test_linked_owner_order_and_request_without_auto_approval_plus_kitchen_isola
             ).status_code
             == 200
         )
+        _wait_for_inbox_drained(dsn)
         charge_body = sent[-1]["text"]["body"]
         assert "https://tavi.example.mx/approve/req_" in charge_body
         assert "nunca autoaprueba" in charge_body.lower()
@@ -527,6 +565,7 @@ def test_linked_owner_order_and_request_without_auto_approval_plus_kitchen_isola
             ).status_code
             == 200
         )
+        _wait_for_inbox_drained(dsn)
         k_body = sent[-1]["text"]["body"]
         assert "A17" in k_body
         assert "Ana" not in k_body
@@ -548,6 +587,7 @@ def test_linked_owner_order_and_request_without_auto_approval_plus_kitchen_isola
             ).status_code
             == 200
         )
+        _wait_for_inbox_drained(dsn)
         assert "no tiene permiso" in sent[-1]["text"]["body"].lower()
 
         # 5. Instant revocation: revoke owner's WhatsApp link -> falls back to unlinked onboarding
@@ -567,6 +607,7 @@ def test_linked_owner_order_and_request_without_auto_approval_plus_kitchen_isola
             ).status_code
             == 200
         )
+        _wait_for_inbox_drained(dsn)
         assert sent[-1]["type"] == "interactive"
         assert "C19" not in json.dumps(sent[-1])
 
@@ -587,6 +628,7 @@ def test_linked_owner_order_and_request_without_auto_approval_plus_kitchen_isola
             ).status_code
             == 200
         )
+        _wait_for_inbox_drained(dsn)
         assert sent[-1]["type"] == "interactive"
         assert "A17" not in json.dumps(sent[-1])
 
@@ -707,7 +749,7 @@ def test_whatsapp_owner_natural_language_delegates_to_chat_agent_without_auto_ap
         sender="5215599990001",
         body="Anota un pastel de fresa de 800 con 400 de anticipo para Sofía",
     )
-    service.handle_webhook(raw_body=raw_create, signature_header=_sign_meta_payload(raw_create))
+    _ingest_and_drain(service, raw_body=raw_create)
     assert "C19" in sent_payloads[-1]["text"]["body"]
 
     # 2. Owner natural-language CoDi request -> web approval link, zero auto-approval
@@ -716,7 +758,7 @@ def test_whatsapp_owner_natural_language_delegates_to_chat_agent_without_auto_ap
         sender="5215599990001",
         body="Prepara el cobro CoDi para A17",
     )
-    service.handle_webhook(raw_body=raw_prep, signature_header=_sign_meta_payload(raw_prep))
+    _ingest_and_drain(service, raw_body=raw_prep)
     assert "https://tavi.example.mx/approve/req_" in sent_payloads[-1]["text"]["body"]
 
     # 3. Kitchen free text NEVER invokes owner chat_agent
@@ -725,7 +767,7 @@ def test_whatsapp_owner_natural_language_delegates_to_chat_agent_without_auto_ap
         sender="5215599990002",
         body="Prepara el cobro CoDi para A17",
     )
-    service.handle_webhook(raw_body=raw_k, signature_header=_sign_meta_payload(raw_k))
+    _ingest_and_drain(service, raw_body=raw_k)
     assert sent_payloads[-1]["type"] == "interactive"
 
     with open_connection(dsn) as conn:
@@ -774,7 +816,8 @@ def test_whatsapp_typing_indicator_and_mx_521_retry(dsn: str) -> None:
         sender="5215663984554",
         body="Hola",
     )
-    res = service.handle_webhook(
+    res = _ingest_and_drain(
+        service,
         raw_body=raw_in,
         signature_header=_sign_meta_payload(raw_in),
     )
@@ -941,7 +984,7 @@ def test_whatsapp_early_beta_judge_interactive_flow_and_prefilled_wa_me(dsn: str
         sender=judge_phone,
         body="Hola, quiero probar TAVI",
     )
-    wa_service.handle_webhook(raw_body=raw_hi, signature_header=_sign_meta_payload(raw_hi))
+    _ingest_and_drain(wa_service, raw_body=raw_hi)
     assert len(sent) == 1
     assert sent[-1]["type"] == "interactive"
     assert sent[-1]["interactive"]["type"] == "button"
@@ -955,7 +998,7 @@ def test_whatsapp_early_beta_judge_interactive_flow_and_prefilled_wa_me(dsn: str
     # Owner "pendientes" and bare "cobrar" -> native interactive list
     for idx, word in enumerate(("pendientes", "cobrar"), start=2):
         raw_list = _build_text_webhook(wamid=f"wamid.judge.{idx}", sender=judge_phone, body=word)
-        wa_service.handle_webhook(raw_body=raw_list, signature_header=_sign_meta_payload(raw_list))
+        _ingest_and_drain(wa_service, raw_body=raw_list)
         assert sent[-1]["type"] == "interactive"
         assert sent[-1]["interactive"]["type"] == "list"
         rows = sent[-1]["interactive"]["action"]["sections"][0]["rows"]
@@ -997,20 +1040,18 @@ def test_whatsapp_early_beta_judge_interactive_flow_and_prefilled_wa_me(dsn: str
         },
         separators=(",", ":"),
     ).encode("utf-8")
-    wa_service.handle_webhook(
-        raw_body=list_reply_raw, signature_header=_sign_meta_payload(list_reply_raw)
-    )
+    _ingest_and_drain(wa_service, raw_body=list_reply_raw)
     prep_body = str(sent[-1]["text"]["body"])
     assert "https://tavi-demo.onrender.com/beta/enter?" in prep_body
     assert "next=%2Fapprove%2Freq_" in prep_body
 
     # Tap "mi panel" and "ver cocina" -> 1-tap /beta/enter links
     raw_panel = _build_text_webhook(wamid="wamid.judge.5", sender=judge_phone, body="mi panel")
-    wa_service.handle_webhook(raw_body=raw_panel, signature_header=_sign_meta_payload(raw_panel))
+    _ingest_and_drain(wa_service, raw_body=raw_panel)
     assert "next=%2Fpanel" in str(sent[-1]["text"]["body"])
 
     raw_cocina = _build_text_webhook(wamid="wamid.judge.6", sender=judge_phone, body="ver cocina")
-    wa_service.handle_webhook(raw_body=raw_cocina, signature_header=_sign_meta_payload(raw_cocina))
+    _ingest_and_drain(wa_service, raw_body=raw_cocina)
     assert "next=%2Fcocina" in str(sent[-1]["text"]["body"])
 
     # Approve and simulate payment -> WhatsApp alert contains /beta/enter link to /cocina
@@ -1061,7 +1102,7 @@ def test_whatsapp_early_beta_judge_interactive_flow_and_prefilled_wa_me(dsn: str
         wa_id=helper_phone,
     )
     raw_k_list = _build_text_webhook(wamid="wamid.hk.1", sender=helper_phone, body="pendientes")
-    wa_service.handle_webhook(raw_body=raw_k_list, signature_header=_sign_meta_payload(raw_k_list))
+    _ingest_and_drain(wa_service, raw_body=raw_k_list)
     assert sent[-1]["type"] == "text"
     assert "A17" in str(sent[-1]["text"]["body"])
     assert "Ana" not in str(sent[-1]["text"]["body"])
@@ -1072,9 +1113,7 @@ def test_whatsapp_early_beta_judge_interactive_flow_and_prefilled_wa_me(dsn: str
         button_id="wa_charge_a17",
         button_title="Cobrar A17 (Ana)",
     )
-    wa_service.handle_webhook(
-        raw_body=raw_k_charge, signature_header=_sign_meta_payload(raw_k_charge)
-    )
+    _ingest_and_drain(wa_service, raw_body=raw_k_charge)
     assert "no tiene permiso" in str(sent[-1]["text"]["body"]).lower()
 
 
@@ -1277,9 +1316,7 @@ def test_whatsapp_voice_note_e2e_transcription_pii_guard_ssrf_and_kitchen_isolat
     raw_unlinked = _build_audio_webhook(
         wamid="wamid.v.unlinked", sender="5215500099999", media_id="media_unlinked"
     )
-    strict_service.handle_webhook(
-        raw_body=raw_unlinked, signature_header=_sign_meta_payload(raw_unlinked)
-    )
+    _ingest_and_drain(strict_service, raw_body=raw_unlinked)
     assert gemini_calls == 0
 
     # 3. Early Beta owner voice note -> creates order + prepares CoDi without auto-approval
@@ -1299,13 +1336,13 @@ def test_whatsapp_voice_note_e2e_transcription_pii_guard_ssrf_and_kitchen_isolat
     owner_phone = "5215577776666"
     next_transcript.append("Anota un pastel de fresa de 800 con 400 de anticipo para Sofía")
     raw_v1 = _build_audio_webhook(wamid="wamid.v.1", sender=owner_phone, media_id="media_1")
-    beta_service.handle_webhook(raw_body=raw_v1, signature_header=_sign_meta_payload(raw_v1))
+    _ingest_and_drain(beta_service, raw_body=raw_v1)
     assert any("Escuché" in str(m.get("text", {}).get("body", "")) for m in sent)
     assert "C19" in str(sent[-1]["text"]["body"])
 
     next_transcript.append("Prepara el cobro CoDi de Ana")
     raw_v2 = _build_audio_webhook(wamid="wamid.v.2", sender=owner_phone, media_id="media_2")
-    beta_service.handle_webhook(raw_body=raw_v2, signature_header=_sign_meta_payload(raw_v2))
+    _ingest_and_drain(beta_service, raw_body=raw_v2)
     assert "https://tavi-demo.onrender.com/beta/enter?" in str(sent[-1]["text"]["body"])
     assert "next=%2Fapprove%2Freq_" in str(sent[-1]["text"]["body"])
 
@@ -1313,7 +1350,7 @@ def test_whatsapp_voice_note_e2e_transcription_pii_guard_ssrf_and_kitchen_isolat
     sent_before_pii = len(sent)
     next_transcript.append("Mi CLABE es 012180001234567899 para activar CoDi")
     raw_v3 = _build_audio_webhook(wamid="wamid.v.3", sender=owner_phone, media_id="media_3")
-    beta_service.handle_webhook(raw_body=raw_v3, signature_header=_sign_meta_payload(raw_v3))
+    _ingest_and_drain(beta_service, raw_body=raw_v3)
     pii_msgs = " ".join(str(m.get("text", {}).get("body", "")) for m in sent[sent_before_pii:])
     assert "012180001234567899" not in pii_msgs
     assert "/onboarding-codi" in pii_msgs or "onboarding-codi" in pii_msgs
@@ -1337,13 +1374,13 @@ def test_whatsapp_voice_note_e2e_transcription_pii_guard_ssrf_and_kitchen_isolat
     )
     next_transcript.append("cobrar A17")
     raw_vk = _build_audio_webhook(wamid="wamid.v.kit", sender=helper_phone, media_id="media_k")
-    beta_service.handle_webhook(raw_body=raw_vk, signature_header=_sign_meta_payload(raw_vk))
+    _ingest_and_drain(beta_service, raw_body=raw_vk)
     assert "no tiene permiso" in str(sent[-1]["text"]["body"]).lower()
 
     # 6. Gemini 503 failure -> graceful Spanish fallback without crashing webhook
     next_transcript.append(None)
     raw_v_err = _build_audio_webhook(wamid="wamid.v.err", sender=owner_phone, media_id="media_err")
-    beta_service.handle_webhook(raw_body=raw_v_err, signature_header=_sign_meta_payload(raw_v_err))
+    _ingest_and_drain(beta_service, raw_body=raw_v_err)
     assert "No pude transcribir tu nota de voz" in str(sent[-1]["text"]["body"])
 
     with open_connection(dsn) as conn:
@@ -1448,27 +1485,27 @@ def test_whatsapp_per_sender_rate_limiter_protects_live_mode_quotas(dsn: str) ->
 
     # 1st voice note allowed (1 Gemini call)
     raw1 = _audio_payload("wamid.rl.1", spammer, "media_1")
-    service.handle_webhook(raw_body=raw1, signature_header=_sign_meta_payload(raw1))
+    _ingest_and_drain(service, raw_body=raw1)
     assert gemini_calls == 1
 
     # 2nd voice note hits voice cap -> single polite notice, 0 extra Gemini calls
     raw2 = _audio_payload("wamid.rl.2", spammer, "media_2")
-    service.handle_webhook(raw_body=raw2, signature_header=_sign_meta_payload(raw2))
+    _ingest_and_drain(service, raw_body=raw2)
     assert gemini_calls == 1
     assert "límite temporal" in str(sent[-1]["text"]["body"]).lower()
 
     # Subsequent text flood beyond cap -> silently dropped after 1 notice (no reply amplification)
     for idx in (3, 4, 5, 6):
         raw_t = _build_text_webhook(wamid=f"wamid.rl.{idx}", sender=spammer, body="pendientes")
-        service.handle_webhook(raw_body=raw_t, signature_header=_sign_meta_payload(raw_t))
+        _ingest_and_drain(service, raw_body=raw_t)
     sent_after_flood = len(sent)
     raw7 = _build_text_webhook(wamid="wamid.rl.7", sender=spammer, body="pendientes")
-    service.handle_webhook(raw_body=raw7, signature_header=_sign_meta_payload(raw7))
+    _ingest_and_drain(service, raw_body=raw7)
     assert len(sent) == sent_after_flood
 
     # Another judge on a different phone is completely unaffected
     raw_ok = _build_text_webhook(wamid="wamid.rl.other", sender=other_judge, body="Hola")
-    service.handle_webhook(raw_body=raw_ok, signature_header=_sign_meta_payload(raw_ok))
+    _ingest_and_drain(service, raw_body=raw_ok)
     assert sent[-1]["type"] == "interactive"
 
 
@@ -1529,7 +1566,7 @@ def test_whatsapp_ayudante_onboarding_redemption_isolation_and_payment_alert(dsn
 
     # 1. Owner sends /ayudante -> receives concise help + /panel URL.
     raw_help = _build_text_webhook(wamid="wamid.hlp.1", sender=owner_phone, body="/ayudante")
-    service.handle_webhook(raw_body=raw_help, signature_header=_sign_meta_payload(raw_help))
+    _ingest_and_drain(service, raw_body=raw_help)
     assert "/ayudante Beto" in str(sent[-1]["text"]["body"])
     assert "/panel" in str(sent[-1]["text"]["body"])
 
@@ -1539,7 +1576,7 @@ def test_whatsapp_ayudante_onboarding_redemption_isolation_and_payment_alert(dsn
         sender=owner_phone,
         body="/ayudante Beto 5512345678",
     )
-    service.handle_webhook(raw_body=raw_pii, signature_header=_sign_meta_payload(raw_pii))
+    _ingest_and_drain(service, raw_body=raw_pii)
     assert "no escribas teléfonos" in str(sent[-1]["text"]["body"]).lower()
 
     # 3. Owner creates Beto assigned to A17 -> 2 bubbles, code NOT stored in whatsapp_chat_turns.
@@ -1549,7 +1586,7 @@ def test_whatsapp_ayudante_onboarding_redemption_isolation_and_payment_alert(dsn
         sender=owner_phone,
         body="/ayudante Beto A17",
     )
-    service.handle_webhook(raw_body=raw_create, signature_header=_sign_meta_payload(raw_create))
+    _ingest_and_drain(service, raw_body=raw_create)
     assert len(sent) - before_count == 2
     owner_bubble = str(sent[-2]["text"]["body"])
     forward_bubble = str(sent[-1]["text"]["body"])
@@ -1575,7 +1612,7 @@ def test_whatsapp_ayudante_onboarding_redemption_isolation_and_payment_alert(dsn
         sender=helper_phone,
         body="tavi_pilot_invalid_short",
     )
-    service.handle_webhook(raw_body=raw_bad, signature_header=_sign_meta_payload(raw_bad))
+    _ingest_and_drain(service, raw_body=raw_bad)
     assert "no es válido" in str(sent[-1]["text"]["body"]).lower()
     conn = open_connection(dsn)
     try:
@@ -1593,10 +1630,7 @@ def test_whatsapp_ayudante_onboarding_redemption_isolation_and_payment_alert(dsn
         sender=owner_phone,
         body=access_code,
     )
-    service.handle_webhook(
-        raw_body=raw_owner_self,
-        signature_header=_sign_meta_payload(raw_owner_self),
-    )
+    _ingest_and_drain(service, raw_body=raw_owner_self)
     assert "ya está vinculado" in str(sent[-1]["text"]["body"]).lower()
 
     # 6. Unlinked helper phone redeems valid code -> links as kitchen to obrador-A, sees ONLY A17.
@@ -1606,7 +1640,7 @@ def test_whatsapp_ayudante_onboarding_redemption_isolation_and_payment_alert(dsn
         sender=helper_phone,
         body=access_code,
     )
-    service.handle_webhook(raw_body=raw_redeem, signature_header=_sign_meta_payload(raw_redeem))
+    _ingest_and_drain(service, raw_body=raw_redeem)
     assert len(sent) - before_redeem == 2
     confirm_msg = str(sent[-2]["text"]["body"])
     orders_msg = str(sent[-1]["text"]["body"])
@@ -1633,7 +1667,7 @@ def test_whatsapp_ayudante_onboarding_redemption_isolation_and_payment_alert(dsn
         sender=helper_phone,
         body="/ayudante Otro",
     )
-    service.handle_webhook(raw_body=raw_hlp_cmd, signature_header=_sign_meta_payload(raw_hlp_cmd))
+    _ingest_and_drain(service, raw_body=raw_hlp_cmd)
     assert "solo la dueña" in str(sent[-1]["text"]["body"]).lower()
 
     # 8. Replay of consumed code from a third unlinked phone fails.
@@ -1643,7 +1677,7 @@ def test_whatsapp_ayudante_onboarding_redemption_isolation_and_payment_alert(dsn
         sender=third_phone,
         body=access_code,
     )
-    service.handle_webhook(raw_body=raw_replay, signature_header=_sign_meta_payload(raw_replay))
+    _ingest_and_drain(service, raw_body=raw_replay)
     assert "no es válido" in str(sent[-1]["text"]["body"]).lower()
 
     # 9. Payment applied on A17 sends isolated kitchen alert directly to Beto's phone.
@@ -1685,6 +1719,6 @@ def test_whatsapp_ayudante_onboarding_redemption_isolation_and_payment_alert(dsn
         sender=helper_phone,
         body=str(fresh_helper["access_code"]),
     )
-    service.handle_webhook(raw_body=raw_relink, signature_header=_sign_meta_payload(raw_relink))
+    _ingest_and_drain(service, raw_body=raw_relink)
     assert "B18" in str(sent[-1]["text"]["body"])
     assert "A17" not in str(sent[-1]["text"]["body"])

@@ -6,13 +6,17 @@ import logging
 import re
 import secrets
 import struct
+import threading
 import time
 import uuid
 import zlib
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from typing import Any, Literal, cast
 from urllib.parse import quote
 
+import httpx
+import psycopg
 import segno
 from psycopg.errors import UniqueViolation
 from psycopg.types.json import Jsonb
@@ -24,6 +28,7 @@ from tavi.domain.errors import (
     ConflictError,
     ForbiddenError,
     NotFoundError,
+    TransientProviderError,
     ValidationError,
 )
 from tavi.domain.models import (
@@ -38,6 +43,13 @@ from tavi.domain.ports import ChatAgentPort, OrderPort
 from tavi.domain.projections import to_public_example_orders
 from tavi.whatsapp.client import ListRow, ListSection, ReplyButton, WhatsAppCloudClient
 from tavi.whatsapp.config import WhatsAppCloudConfig
+from tavi.whatsapp.inbox import (
+    InboxEnvelopeError,
+    decrypt_inbound_message,
+    derive_inbox_key,
+    encrypt_inbound_message,
+    sanitize_error_code,
+)
 from tavi.whatsapp.transcribe import AudioTranscriberPort
 from tavi.whatsapp.webhook import (
     InboundWhatsAppMessage,
@@ -255,6 +267,7 @@ class WhatsAppChannelService:
         rate_limit_window_seconds: float = 600.0,
         max_messages_per_window: int = 25,
         max_voice_notes_per_window: int = 8,
+        max_inbox_attempts: int = 5,
     ) -> None:
         self._dsn = dsn
         self._config = config
@@ -265,6 +278,12 @@ class WhatsAppChannelService:
         self._transcriber = transcriber
         self._enable_self_serve_beta = enable_self_serve_beta
         self._issue_beta_handoff = issue_beta_handoff
+        self._inbox_key = derive_inbox_key(
+            app_secret=config.app_secret,
+            phone_number_id=config.phone_number_id,
+        )
+        self._max_inbox_attempts = max(1, max_inbox_attempts)
+        self._state_lock = threading.Lock()
         # In-memory 24h customer-service-window reply targets (zero raw phones in PostgreSQL).
         self._recent_owner_wa_ids: dict[str, tuple[str, float]] = {}
         self._recent_helper_wa_ids: dict[tuple[str, str], tuple[str, float]] = {}
@@ -397,7 +416,7 @@ class WhatsAppChannelService:
             )
         return self._resolve_linked_actor(wa_id)
 
-    def _prune_notify_cache(self, now: float) -> None:
+    def _prune_notify_cache_locked(self, now: float) -> None:
         cutoff = now - self._notify_ttl_seconds
         self._recent_owner_wa_ids = {
             k: v for k, v in self._recent_owner_wa_ids.items() if v[1] >= cutoff
@@ -409,9 +428,10 @@ class WhatsAppChannelService:
     def register_owner_notify_target(self, *, shop_id: str, wa_id: str) -> None:
         """Record an active 24h WhatsApp reply target in memory (never persisted to DB)."""
         now = time.monotonic()
-        if len(self._recent_owner_wa_ids) >= self._max_cached_targets:
-            self._prune_notify_cache(now)
-        self._recent_owner_wa_ids[shop_id] = (wa_id, now)
+        with self._state_lock:
+            if len(self._recent_owner_wa_ids) >= self._max_cached_targets:
+                self._prune_notify_cache_locked(now)
+            self._recent_owner_wa_ids[shop_id] = (wa_id, now)
 
     def register_helper_notify_target(
         self,
@@ -422,9 +442,10 @@ class WhatsAppChannelService:
     ) -> None:
         """Record an active 24h helper WhatsApp target in memory (never persisted to DB)."""
         now = time.monotonic()
-        if len(self._recent_helper_wa_ids) >= self._max_cached_targets:
-            self._prune_notify_cache(now)
-        self._recent_helper_wa_ids[(shop_id, person_id)] = (wa_id, now)
+        with self._state_lock:
+            if len(self._recent_helper_wa_ids) >= self._max_cached_targets:
+                self._prune_notify_cache_locked(now)
+            self._recent_helper_wa_ids[(shop_id, person_id)] = (wa_id, now)
 
     def _assigned_helper_person_ids(self, *, shop_id: str, order_id: str) -> list[str]:
         conn = open_connection(self._dsn)
@@ -454,21 +475,23 @@ class WhatsAppChannelService:
         delivered = False
         owner_wa_id: str | None = None
         owner_actor_resolved: ActorContext | None = None
-        cached_owner = self._recent_owner_wa_ids.get(notice.shop_id)
-        if cached_owner is not None:
-            cand_owner_wa, recorded_at = cached_owner
-            if recorded_at < cutoff:
+        with self._state_lock:
+            cached_owner = self._recent_owner_wa_ids.get(notice.shop_id)
+            if cached_owner is not None and cached_owner[1] < cutoff:
                 self._recent_owner_wa_ids.pop(notice.shop_id, None)
+                cached_owner = None
+        if cached_owner is not None:
+            cand_owner_wa, _ = cached_owner
+            owner_actor = self._resolve_linked_actor(cand_owner_wa)
+            if (
+                owner_actor is not None
+                and owner_actor.shop_id == notice.shop_id
+                and owner_actor.role == "owner"
+            ):
+                owner_wa_id = cand_owner_wa
+                owner_actor_resolved = owner_actor
             else:
-                owner_actor = self._resolve_linked_actor(cand_owner_wa)
-                if (
-                    owner_actor is not None
-                    and owner_actor.shop_id == notice.shop_id
-                    and owner_actor.role == "owner"
-                ):
-                    owner_wa_id = cand_owner_wa
-                    owner_actor_resolved = owner_actor
-                else:
+                with self._state_lock:
                     self._recent_owner_wa_ids.pop(notice.shop_id, None)
 
         if owner_wa_id and owner_actor_resolved is not None:
@@ -501,7 +524,9 @@ class WhatsAppChannelService:
             delivered = delivered or result.ok
 
         # Strictly closed operational projection for assigned helpers (ZERO alias/amounts/bank).
-        if notice.ready_to_prepare and self._recent_helper_wa_ids:
+        with self._state_lock:
+            has_helpers = bool(self._recent_helper_wa_ids)
+        if notice.ready_to_prepare and has_helpers:
             helper_body = (
                 "Luz verde operativa de TAVI\n"
                 f"• Folio: {notice.reference}\n"
@@ -514,13 +539,14 @@ class WhatsAppChannelService:
                 shop_id=notice.shop_id,
                 order_id=notice.order_id,
             ):
-                cached_helper = self._recent_helper_wa_ids.get((notice.shop_id, person_id))
+                with self._state_lock:
+                    cached_helper = self._recent_helper_wa_ids.get((notice.shop_id, person_id))
+                    if cached_helper is not None and cached_helper[1] < cutoff:
+                        self._recent_helper_wa_ids.pop((notice.shop_id, person_id), None)
+                        cached_helper = None
                 if cached_helper is None:
                     continue
-                helper_wa_id, helper_recorded_at = cached_helper
-                if helper_recorded_at < cutoff:
-                    self._recent_helper_wa_ids.pop((notice.shop_id, person_id), None)
-                    continue
+                helper_wa_id, _ = cached_helper
                 helper_actor = self._resolve_linked_actor(helper_wa_id)
                 if (
                     helper_actor is None
@@ -528,7 +554,8 @@ class WhatsAppChannelService:
                     or helper_actor.person_id != person_id
                     or helper_actor.role != "kitchen"
                 ):
-                    self._recent_helper_wa_ids.pop((notice.shop_id, person_id), None)
+                    with self._state_lock:
+                        self._recent_helper_wa_ids.pop((notice.shop_id, person_id), None)
                     continue
                 if helper_wa_id == owner_wa_id or helper_wa_id in sent_targets:
                     continue
@@ -542,20 +569,22 @@ class WhatsAppChannelService:
         """Send forwardable QR PNG (2 bubbles) or Push CoDi confirmation to owner's WhatsApp."""
         now = time.monotonic()
         cutoff = now - self._notify_ttl_seconds
-        cached_owner = self._recent_owner_wa_ids.get(notice.shop_id)
+        with self._state_lock:
+            cached_owner = self._recent_owner_wa_ids.get(notice.shop_id)
+            if cached_owner is not None and cached_owner[1] < cutoff:
+                self._recent_owner_wa_ids.pop(notice.shop_id, None)
+                cached_owner = None
         if cached_owner is None:
             return False
-        cand_owner_wa, recorded_at = cached_owner
-        if recorded_at < cutoff:
-            self._recent_owner_wa_ids.pop(notice.shop_id, None)
-            return False
+        cand_owner_wa, _ = cached_owner
         owner_actor = self._resolve_linked_actor(cand_owner_wa)
         if (
             owner_actor is None
             or owner_actor.shop_id != notice.shop_id
             or owner_actor.role != "owner"
         ):
-            self._recent_owner_wa_ids.pop(notice.shop_id, None)
+            with self._state_lock:
+                self._recent_owner_wa_ids.pop(notice.shop_id, None)
             return False
 
         amount_mxn = cents_to_mxn_decimal(notice.amount_cents)
@@ -883,36 +912,52 @@ class WhatsAppChannelService:
         now = time.monotonic()
         cutoff = now - self._rate_limit_window_seconds
         sender_key = hash_wa_id(msg.from_wa_id)
+        should_warn = False
 
-        if len(self._sender_msg_timestamps) >= self._max_cached_targets:
-            self._sender_msg_timestamps = {
-                k: [t for t in ts if t >= cutoff]
-                for k, ts in self._sender_msg_timestamps.items()
-                if ts and ts[-1] >= cutoff
-            }
-            self._sender_voice_timestamps = {
-                k: [t for t in ts if t >= cutoff]
-                for k, ts in self._sender_voice_timestamps.items()
-                if ts and ts[-1] >= cutoff
-            }
-            self._sender_rate_warned_until = {
-                k: until for k, until in self._sender_rate_warned_until.items() if until > now
-            }
+        with self._state_lock:
+            if len(self._sender_msg_timestamps) >= self._max_cached_targets:
+                self._sender_msg_timestamps = {
+                    k: [t for t in ts if t >= cutoff]
+                    for k, ts in self._sender_msg_timestamps.items()
+                    if ts and ts[-1] >= cutoff
+                }
+                self._sender_voice_timestamps = {
+                    k: [t for t in ts if t >= cutoff]
+                    for k, ts in self._sender_voice_timestamps.items()
+                    if ts and ts[-1] >= cutoff
+                }
+                self._sender_rate_warned_until = {
+                    k: until for k, until in self._sender_rate_warned_until.items() if until > now
+                }
 
-        msg_ts = [t for t in self._sender_msg_timestamps.get(sender_key, []) if t >= cutoff]
-        is_voice = msg.message_type in {"audio", "voice"}
-        voice_ts = [t for t in self._sender_voice_timestamps.get(sender_key, []) if t >= cutoff]
+            msg_ts = [t for t in self._sender_msg_timestamps.get(sender_key, []) if t >= cutoff]
+            is_voice = msg.message_type in {"audio", "voice"}
+            voice_ts = [t for t in self._sender_voice_timestamps.get(sender_key, []) if t >= cutoff]
 
-        over_msg = len(msg_ts) >= self._max_messages_per_window
-        over_voice = is_voice and len(voice_ts) >= self._max_voice_notes_per_window
-        if over_msg or over_voice:
-            if self._sender_rate_warned_until.get(sender_key, 0.0) <= now:
-                window_anchor = (
-                    voice_ts[0] if (over_voice and voice_ts) else (msg_ts[0] if msg_ts else now)
-                )
-                self._sender_rate_warned_until[sender_key] = (
-                    window_anchor + self._rate_limit_window_seconds
-                )
+            over_msg = len(msg_ts) >= self._max_messages_per_window
+            over_voice = is_voice and len(voice_ts) >= self._max_voice_notes_per_window
+            if over_msg or over_voice:
+                if self._sender_rate_warned_until.get(sender_key, 0.0) <= now:
+                    window_anchor = (
+                        voice_ts[0]
+                        if (over_voice and voice_ts)
+                        else (msg_ts[0] if msg_ts else now)
+                    )
+                    self._sender_rate_warned_until[sender_key] = (
+                        window_anchor + self._rate_limit_window_seconds
+                    )
+                    should_warn = True
+                allowed = False
+            else:
+                msg_ts.append(now)
+                self._sender_msg_timestamps[sender_key] = msg_ts
+                if is_voice:
+                    voice_ts.append(now)
+                    self._sender_voice_timestamps[sender_key] = voice_ts
+                allowed = True
+
+        if not allowed:
+            if should_warn:
                 self._client.send_text(
                     to_wa_id=msg.from_wa_id,
                     body=(
@@ -921,17 +966,18 @@ class WhatsAppChannelService:
                     ),
                 )
             return False
-
-        msg_ts.append(now)
-        self._sender_msg_timestamps[sender_key] = msg_ts
-        if is_voice:
-            voice_ts.append(now)
-            self._sender_voice_timestamps[sender_key] = voice_ts
         return True
 
-    def _claim_inbound_wamid(self, msg: InboundWhatsAppMessage) -> bool:
+    def _claim_and_enqueue_message(self, msg: InboundWhatsAppMessage) -> bool:
+        """Atomically claim wamid and enqueue encrypted envelope into whatsapp_webhook_inbox."""
         sender_hash = hash_wa_id(msg.from_wa_id)
         phone_id = msg.phone_number_id or self._config.phone_number_id
+        encrypted_envelope = encrypt_inbound_message(
+            msg,
+            key=self._inbox_key,
+            phone_number_id=phone_id,
+            sender_hash=sender_hash,
+        )
         with transaction(self._dsn) as conn:
             row = conn.execute(
                 """
@@ -942,7 +988,19 @@ class WhatsAppChannelService:
                 """,
                 (msg.wamid, phone_id, sender_hash),
             ).fetchone()
-        return row is not None
+            if row is None:
+                return False
+            conn.execute(
+                """
+                INSERT INTO whatsapp_webhook_inbox (
+                    wamid, phone_number_id, sender_hash, message_type,
+                    encrypted_payload, status, attempts, next_attempt_at
+                )
+                VALUES (%s, %s, %s, %s, %s, 'pending', 0, NOW())
+                """,
+                (msg.wamid, phone_id, sender_hash, msg.message_type, encrypted_envelope),
+            )
+        return True
 
     def _resolve_linked_actor(self, wa_id: str) -> ActorContext | None:
         wa_hash = hash_wa_id(wa_id)
@@ -1030,14 +1088,9 @@ class WhatsAppChannelService:
         for msg in messages:
             if msg.phone_number_id and msg.phone_number_id != self._config.phone_number_id:
                 continue
-            if not self._claim_inbound_wamid(msg):
+            if not self._claim_and_enqueue_message(msg):
                 duplicates += 1
                 continue
-            if not self._allow_inbound_rate(msg):
-                processed += 1
-                continue
-            self._client.send_typing_indicator(message_id=msg.wamid)
-            self._dispatch_message(msg)
             processed += 1
 
         status: Literal["duplicate", "ok"] = (
@@ -1048,6 +1101,232 @@ class WhatsAppChannelService:
             "processed": processed,
             "duplicates": duplicates,
         }
+
+    def _mark_inbox_processed(self, *, inbox_id: int, attempt: int) -> bool:
+        with transaction(self._dsn) as conn:
+            row = conn.execute(
+                """
+                UPDATE whatsapp_webhook_inbox
+                SET status = 'processed',
+                    encrypted_payload = NULL,
+                    locked_until = NULL,
+                    last_error = NULL,
+                    processed_at = NOW()
+                WHERE id = %s
+                  AND status = 'processing'
+                  AND attempts = %s
+                  AND locked_until > clock_timestamp()
+                RETURNING id
+                """,
+                (inbox_id, attempt),
+            ).fetchone()
+        return row is not None
+
+    def _mark_inbox_retry(
+        self,
+        *,
+        inbox_id: int,
+        attempt: int,
+        retry_seconds: int,
+        error_code: str,
+    ) -> bool:
+        with transaction(self._dsn) as conn:
+            row = conn.execute(
+                """
+                UPDATE whatsapp_webhook_inbox
+                SET status = 'pending',
+                    locked_until = NULL,
+                    next_attempt_at = NOW() + (%s * INTERVAL '1 second'),
+                    last_error = %s
+                WHERE id = %s
+                  AND status = 'processing'
+                  AND attempts = %s
+                  AND locked_until > clock_timestamp()
+                RETURNING id
+                """,
+                (retry_seconds, error_code, inbox_id, attempt),
+            ).fetchone()
+        return row is not None
+
+    def _mark_inbox_failed(
+        self,
+        *,
+        inbox_id: int,
+        attempt: int,
+        error_code: str,
+    ) -> bool:
+        with transaction(self._dsn) as conn:
+            row = conn.execute(
+                """
+                UPDATE whatsapp_webhook_inbox
+                SET status = 'failed',
+                    encrypted_payload = NULL,
+                    locked_until = NULL,
+                    last_error = %s,
+                    processed_at = NOW()
+                WHERE id = %s
+                  AND status = 'processing'
+                  AND attempts = %s
+                  AND locked_until > clock_timestamp()
+                RETURNING id
+                """,
+                (error_code, inbox_id, attempt),
+            ).fetchone()
+        return row is not None
+
+    def _transient_outbound_context(self) -> AbstractContextManager[None]:
+        ctx_factory = getattr(self._client, "raise_on_transient_error", None)
+        if callable(ctx_factory):
+            return cast(AbstractContextManager[None], ctx_factory())
+        return nullcontext()
+
+    def process_one_inbox_job(self, *, lease_seconds: int = 120) -> bool:
+        """Claim one due inbox row with per-sender FIFO serialization and process it off-tx."""
+        with transaction(self._dsn) as conn:
+            row = conn.execute(
+                """
+                WITH candidate AS (
+                    SELECT i.id
+                    FROM whatsapp_webhook_inbox AS i
+                    WHERE i.phone_number_id = %s
+                      AND (
+                          (i.status = 'pending' AND i.next_attempt_at <= NOW())
+                          OR (i.status = 'processing' AND i.locked_until <= NOW())
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM whatsapp_webhook_inbox AS active
+                          WHERE active.phone_number_id = i.phone_number_id
+                            AND active.sender_hash = i.sender_hash
+                            AND active.id <> i.id
+                            AND active.status = 'processing'
+                            AND active.locked_until > NOW()
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM whatsapp_webhook_inbox AS earlier
+                          WHERE earlier.phone_number_id = i.phone_number_id
+                            AND earlier.sender_hash = i.sender_hash
+                            AND earlier.id < i.id
+                            AND earlier.status IN ('pending', 'processing')
+                      )
+                    ORDER BY i.id ASC
+                    FOR UPDATE OF i SKIP LOCKED
+                    LIMIT 1
+                )
+                UPDATE whatsapp_webhook_inbox AS job
+                SET status = 'processing',
+                    locked_until = NOW() + (%s * INTERVAL '1 second'),
+                    attempts = job.attempts + 1
+                FROM candidate
+                WHERE job.id = candidate.id
+                RETURNING job.id, job.wamid, job.phone_number_id, job.sender_hash,
+                          job.encrypted_payload, job.attempts
+                """,
+                (self._config.phone_number_id, max(1, lease_seconds)),
+            ).fetchone()
+        if row is None:
+            return False
+
+        inbox_id = int(row["id"])
+        attempt = int(row["attempts"])
+        wamid = str(row["wamid"])
+        phone_number_id = str(row["phone_number_id"])
+        sender_hash = str(row["sender_hash"])
+
+        try:
+            msg = decrypt_inbound_message(
+                row["encrypted_payload"],
+                key=self._inbox_key,
+                phone_number_id=phone_number_id,
+                wamid=wamid,
+                sender_hash=sender_hash,
+            )
+        except InboxEnvelopeError as exc:
+            error_code = sanitize_error_code(exc, transient=False)
+            _LOGGER.warning(
+                "WhatsApp inbox decrypt failed inbox_id=%s code=%s",
+                inbox_id,
+                error_code,
+            )
+            self._mark_inbox_failed(inbox_id=inbox_id, attempt=attempt, error_code=error_code)
+            return True
+
+        try:
+            if not self._allow_inbound_rate(msg):
+                self._mark_inbox_processed(inbox_id=inbox_id, attempt=attempt)
+                return True
+            self._client.send_typing_indicator(message_id=msg.wamid)
+            with self._transient_outbound_context():
+                self._dispatch_message(msg)
+        except (
+            TransientProviderError,
+            httpx.HTTPError,
+            psycopg.OperationalError,
+            psycopg.InterfaceError,
+            TimeoutError,
+            ConnectionError,
+        ) as exc:
+            error_code = sanitize_error_code(exc, transient=True)
+            if attempt < self._max_inbox_attempts:
+                retry_seconds = min(60, 2 ** min(attempt, 6))
+                _LOGGER.warning(
+                    "WhatsApp inbox transient failure inbox_id=%s attempt=%s retry_s=%s code=%s",
+                    inbox_id,
+                    attempt,
+                    retry_seconds,
+                    error_code,
+                )
+                self._mark_inbox_retry(
+                    inbox_id=inbox_id,
+                    attempt=attempt,
+                    retry_seconds=retry_seconds,
+                    error_code=error_code,
+                )
+            else:
+                _LOGGER.warning(
+                    "WhatsApp inbox exhausted retries inbox_id=%s attempts=%s code=%s",
+                    inbox_id,
+                    attempt,
+                    error_code,
+                )
+                self._mark_inbox_failed(
+                    inbox_id=inbox_id,
+                    attempt=attempt,
+                    error_code=error_code,
+                )
+            return True
+        except Exception as exc:
+            error_code = sanitize_error_code(exc, transient=False)
+            _LOGGER.warning(
+                "WhatsApp inbox permanent failure inbox_id=%s attempt=%s code=%s",
+                inbox_id,
+                attempt,
+                error_code,
+            )
+            self._mark_inbox_failed(
+                inbox_id=inbox_id,
+                attempt=attempt,
+                error_code=error_code,
+            )
+            return True
+
+        self._mark_inbox_processed(inbox_id=inbox_id, attempt=attempt)
+        return True
+
+    def process_pending_inbox(
+        self,
+        *,
+        batch_size: int = 20,
+        lease_seconds: int = 120,
+    ) -> int:
+        """Process up to batch_size due WhatsApp inbox jobs synchronously."""
+        processed = 0
+        for _ in range(max(1, batch_size)):
+            if not self.process_one_inbox_job(lease_seconds=lease_seconds):
+                break
+            processed += 1
+        return processed
 
     def _send_mcp_connect_messages(self, to_wa_id: str) -> None:
         base = self._public_base_url

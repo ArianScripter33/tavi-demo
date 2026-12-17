@@ -14,6 +14,7 @@ db/007_inbox_retry.sql
 db/008_pilot_web_sessions.sql
 db/009_balance_payment_applications.sql
 db/010_whatsapp_sessions.sql
+db/011_whatsapp_inbox.sql
 docs/CONTRACT.md
 docs/ENTREGA_PUBLICA.md
 docs/EVALUACION_SIMULA.md
@@ -90,6 +91,8 @@ src/tavi/web/whatsapp/routes.py
 src/tavi/whatsapp/__init__.py
 src/tavi/whatsapp/client.py
 src/tavi/whatsapp/config.py
+src/tavi/whatsapp/inbox.py
+src/tavi/whatsapp/runner.py
 src/tavi/whatsapp/service.py
 src/tavi/whatsapp/transcribe.py
 src/tavi/whatsapp/webhook.py
@@ -124,4 +127,5 @@ tests/security/test_audit_remediations.py
 tests/security/test_security_slice5.py
 tests/whatsapp/__init__.py
 tests/whatsapp/test_whatsapp_cloud_api.py
+tests/whatsapp/test_whatsapp_durable_inbox.py
 uv.lock

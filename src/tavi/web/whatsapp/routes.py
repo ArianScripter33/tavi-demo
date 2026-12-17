@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from fastapi import APIRouter, Query, Request
@@ -25,6 +26,8 @@ class CreateWhatsAppLinkPayload(BaseModel):
 def build_whatsapp_router(
     identity: IdentityService,
     whatsapp_service: WhatsAppChannelService | None = None,
+    *,
+    on_enqueued: Callable[[], None] | None = None,
 ) -> APIRouter:
     router = APIRouter()
 
@@ -55,6 +58,8 @@ def build_whatsapp_router(
             raw_body=raw_body,
             signature_header=signature,
         )
+        if on_enqueued is not None and int(result.get("processed", 0)) > 0:
+            on_enqueued()
         return JSONResponse(status_code=200, content=result)
 
     @router.post("/v1/whatsapp/links", status_code=201)
