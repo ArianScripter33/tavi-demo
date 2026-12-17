@@ -7,7 +7,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from tavi.db.connection import open_connection
+from tavi.db.connection import close_pool, open_connection
 from tavi.db.migrations import apply_migrations
 
 HOMEBREW_PG17_BIN = Path("/opt/homebrew/opt/postgresql@17/bin")
@@ -37,6 +37,7 @@ class EphemeralPostgres:
     dsn: str
 
     def stop_and_cleanup(self) -> None:
+        close_pool(self.dsn)
         pg_ctl = _resolve_pg_binary("pg_ctl")
         subprocess.run(  # noqa: S603
             [pg_ctl, "-D", str(self.data_dir), "-m", "immediate", "stop"],

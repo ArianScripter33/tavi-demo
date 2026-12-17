@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from tavi.db.connection import PoolConfig, close_pool, open_pool
 from tavi.domain.errors import TaviError, ValidationError
 from tavi.domain.models import PaymentAppliedNotice
 from tavi.domain.ports import ChatAgentPort
@@ -44,6 +45,9 @@ class _McpAsgiBridge:
 def create_app(
     dsn: str,
     *,
+    identity: IdentityService | None = None,
+    orders: OrderService | None = None,
+    pool_config: PoolConfig | None = None,
     issuance: IssuanceService | None = None,
     workers_by_binding: dict[str, ReconciliationWorker] | None = None,
     public_base_url: str = "http://127.0.0.1:8000",
@@ -79,20 +83,22 @@ def create_app(
         ):
             raise ValidationError("Pilot login needs an HTTPS origin or a local HTTP address")
 
-    identity = IdentityService(dsn)
-    orders = OrderService(dsn, identity)
+    resolved_identity = identity if identity is not None else IdentityService(dsn)
+    resolved_orders = orders if orders is not None else OrderService(dsn, resolved_identity)
 
     mcp_server: Any = None
     mcp_http_app: Any = None
     if mount_mcp:
         mcp_server, mcp_http_app = build_mcp_http_app(
-            TaviMcpServer(identity, orders),
+            TaviMcpServer(resolved_identity, resolved_orders),
             public_base_url=public_base_url,
         )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         async with AsyncExitStack() as stack:
+            await asyncio.to_thread(open_pool, dsn, config=pool_config)
+            stack.push_async_callback(asyncio.to_thread, close_pool, dsn)
             if mcp_server is not None:
                 await stack.enter_async_context(mcp_server.session_manager.run())
             stopping = asyncio.Event()
@@ -151,16 +157,16 @@ def create_app(
 
     app.include_router(
         build_api_router(
-            identity=identity,
-            orders=orders,
+            identity=resolved_identity,
+            orders=resolved_orders,
             issuance=issuance,
             workers_by_binding=workers_by_binding,
         )
     )
     app.include_router(
         build_approve_router(
-            identity,
-            orders,
+            resolved_identity,
+            resolved_orders,
             issuance=issuance,
             on_issuance_completed=(
                 whatsapp_service.notify_issuance_completed if whatsapp_service is not None else None
@@ -174,8 +180,8 @@ def create_app(
     )
     app.include_router(
         build_kitchen_and_landing_router(
-            identity,
-            orders,
+            resolved_identity,
+            resolved_orders,
             public_base_url=public_base_url,
             whatsapp_wa_me_url=whatsapp_wa_me_url,
             whatsapp_webhook_configured=whatsapp_service is not None,
@@ -186,7 +192,7 @@ def create_app(
     app.include_router(build_static_assets_router())
     app.include_router(
         build_whatsapp_router(
-            identity,
+            resolved_identity,
             whatsapp_service=whatsapp_service,
         )
     )
