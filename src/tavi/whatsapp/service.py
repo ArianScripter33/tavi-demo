@@ -145,23 +145,29 @@ _RESET_MEMORY_COMMANDS: frozenset[str] = frozenset(
 
 def _render_qr_rgb8_png(qr_payload: str, *, scale: int = 10, border: int = 4) -> bytes:
     """Render an 8-bit RGB PNG (bit_depth=8, color_type=2) required by WhatsApp Cloud API."""
+    if scale < 1:
+        raise ValueError("scale must be >= 1")
     qr = segno.make(qr_payload.strip(), error="m")
-    rows = [list(row) for row in qr.matrix_iter(scale=scale, border=border)]
-    height = len(rows)
-    width = len(rows[0]) if height else 0
+    black_run = b"\x00\x00\x00" * scale
+    white_run = b"\xff\xff\xff" * scale
     raw = bytearray()
-    black = b"\x00\x00\x00"
-    white = b"\xff\xff\xff"
-    for row in rows:
-        raw.append(0)
-        raw.extend(b"".join(black if bit else white for bit in row))
+    mod_h = 0
+    mod_w = 0
+    for mod_row in qr.matrix_iter(scale=1, border=border):
+        scanline = b"\x00" + b"".join(black_run if bit else white_run for bit in mod_row)
+        if mod_h == 0:
+            mod_w = (len(scanline) - 1) // (3 * scale)
+        mod_h += 1
+        raw.extend(scanline * scale)
+    width = mod_w * scale
+    height = mod_h * scale
 
     def _chunk(chunk_type: bytes, data: bytes) -> bytes:
         crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
         return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
 
     ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-    idat = zlib.compress(bytes(raw), level=6)
+    idat = zlib.compress(raw, level=1)
     return (
         b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
     )
