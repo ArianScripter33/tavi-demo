@@ -281,7 +281,7 @@ logger = logging.getLogger(__name__)
 
 
 class OpenRouterChatAgent:
-    """OpenRouter LLM agent (default meta/muse-ember-1.1:free) bound to 4 closed MCP tools."""
+    """OpenRouter LLM agent (default meta/muse-ember-1.1) bound to 4 closed MCP tools."""
 
     def __init__(
         self,

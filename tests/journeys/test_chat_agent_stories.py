@@ -189,7 +189,7 @@ def test_story4_balance_payment_request_after_verified_deposit(dsn: str) -> None
 def _or_config() -> OpenRouterConfig:
     return OpenRouterConfig(
         api_key="or-test-key-synthetic",
-        model="meta/muse-ember-1.1:free",
+        model="meta/muse-ember-1.1",
         base_url="https://synthetic.openrouter.local/api/v1",
         timeout_seconds=5.0,
     )
@@ -279,8 +279,8 @@ def test_openrouter_agent_multi_round_list_and_prepare_request(dsn: str) -> None
     )
     turn = agent.handle_turn(actor=actor, message="Revisa pedidos y prepara el cobro de A17")
 
-    assert [p["model"] for p in captured_payloads] == ["meta/muse-ember-1.1:free"] * 3
-    assert all(p["reasoning"] == {"effort": "medium"} for p in captured_payloads)
+    assert [p["model"] for p in captured_payloads] == ["meta/muse-ember-1.1"] * 3
+    assert all(p["reasoning"] == {"effort": "low"} for p in captured_payloads)
     assert all(p["max_tokens"] == 2400 for p in captured_payloads)
     assert "list_orders" in turn["mcp_trace"]
     assert "create_payment_request" in turn["mcp_trace"]

@@ -42,9 +42,9 @@ class RuntimeSettings:
     whatsapp_graph_api_version: str = "v27.0"
     whatsapp_base_url: str = "https://graph.facebook.com"
     openrouter_api_key: str | None = field(default=None, repr=False)
-    openrouter_model: str = "meta/muse-ember-1.1:free"
+    openrouter_model: str = "meta/muse-ember-1.1"
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
-    openrouter_reasoning_effort: str = "medium"
+    openrouter_reasoning_effort: str = "low"
     gemini_api_key: str | None = field(default=None, repr=False)
     gemini_transcribe_model: str = DEFAULT_GEMINI_TRANSCRIBE_MODEL
     gemini_base_url: str = DEFAULT_GEMINI_BASE_URL
@@ -104,15 +104,17 @@ class RuntimeSettings:
             or None
         )
         or_model = (
-            source.get("TAVI_OPENROUTER_MODEL", "meta/muse-ember-1.1:free").strip()
-            or "meta/muse-ember-1.1:free"
+            source.get("TAVI_OPENROUTER_MODEL", "meta/muse-ember-1.1").strip()
+            or "meta/muse-ember-1.1"
         )
+        if or_model == "meta/muse-ember-1.1:free":
+            or_model = "meta/muse-ember-1.1"
         or_base_url = (
             source.get("TAVI_OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1").strip()
             or "https://openrouter.ai/api/v1"
         )
         or_reasoning = (
-            source.get("TAVI_OPENROUTER_REASONING_EFFORT", "medium").strip().lower() or "medium"
+            source.get("TAVI_OPENROUTER_REASONING_EFFORT", "low").strip().lower() or "low"
         )
         if or_reasoning not in {"low", "medium", "high"}:
             raise ValidationError(
