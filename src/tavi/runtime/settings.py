@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from tavi.chat.config import OpenRouterConfig
+from tavi.db.connection import DEFAULT_POOL_CONFIG, PoolConfig
 from tavi.domain.errors import ValidationError
 from tavi.pey.config import PeyIntegrationConfig
 from tavi.whatsapp.config import WhatsAppCloudConfig
@@ -20,6 +21,11 @@ class RuntimeSettings:
     """Environment-driven runtime configuration; secrets excluded from repr()."""
 
     database_url: str = field(repr=False)
+    db_pool_min_size: int = DEFAULT_POOL_CONFIG.min_size
+    db_pool_max_size: int = DEFAULT_POOL_CONFIG.max_size
+    db_pool_timeout: float = DEFAULT_POOL_CONFIG.timeout
+    db_pool_max_idle: float = DEFAULT_POOL_CONFIG.max_idle
+    db_pool_max_lifetime: float = DEFAULT_POOL_CONFIG.max_lifetime
     public_base_url: str = "http://127.0.0.1:8000"
     host: str = "127.0.0.1"
     port: int = 8000
@@ -134,8 +140,41 @@ class RuntimeSettings:
             or DEFAULT_GEMINI_BASE_URL
         )
 
+        def _parse_int(key: str, default: int) -> int:
+            raw = source.get(key, "").strip()
+            if not raw:
+                return default
+            try:
+                return int(raw)
+            except ValueError as exc:
+                raise ValidationError(f"{key} must be an integer") from exc
+
+        def _parse_float(key: str, default: float) -> float:
+            raw = source.get(key, "").strip()
+            if not raw:
+                return default
+            try:
+                return float(raw)
+            except ValueError as exc:
+                raise ValidationError(f"{key} must be a number") from exc
+
+        pool_cfg = PoolConfig(
+            min_size=_parse_int("TAVI_DB_POOL_MIN_SIZE", DEFAULT_POOL_CONFIG.min_size),
+            max_size=_parse_int("TAVI_DB_POOL_MAX_SIZE", DEFAULT_POOL_CONFIG.max_size),
+            timeout=_parse_float("TAVI_DB_POOL_TIMEOUT", DEFAULT_POOL_CONFIG.timeout),
+            max_idle=_parse_float("TAVI_DB_POOL_MAX_IDLE", DEFAULT_POOL_CONFIG.max_idle),
+            max_lifetime=_parse_float(
+                "TAVI_DB_POOL_MAX_LIFETIME", DEFAULT_POOL_CONFIG.max_lifetime
+            ),
+        )
+
         return cls(
             database_url=database_url,
+            db_pool_min_size=pool_cfg.min_size,
+            db_pool_max_size=pool_cfg.max_size,
+            db_pool_timeout=pool_cfg.timeout,
+            db_pool_max_idle=pool_cfg.max_idle,
+            db_pool_max_lifetime=pool_cfg.max_lifetime,
             public_base_url=public_base_url.rstrip("/"),
             host=host,
             port=port,
@@ -171,6 +210,15 @@ class RuntimeSettings:
             gemini_api_key=gemini_api_key,
             gemini_transcribe_model=gemini_model,
             gemini_base_url=gemini_base_url,
+        )
+
+    def to_pool_config(self) -> PoolConfig:
+        return PoolConfig(
+            min_size=self.db_pool_min_size,
+            max_size=self.db_pool_max_size,
+            timeout=self.db_pool_timeout,
+            max_idle=self.db_pool_max_idle,
+            max_lifetime=self.db_pool_max_lifetime,
         )
 
     def to_pey_config(self) -> PeyIntegrationConfig | None:

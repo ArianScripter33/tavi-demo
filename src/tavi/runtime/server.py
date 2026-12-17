@@ -97,6 +97,9 @@ def create_runtime_app(settings: RuntimeSettings | None = None) -> FastAPI:
 
     return create_app(
         cfg.database_url,
+        identity=identity,
+        orders=orders,
+        pool_config=cfg.to_pool_config(),
         issuance=issuance,
         workers_by_binding=workers,
         public_base_url=cfg.public_base_url,

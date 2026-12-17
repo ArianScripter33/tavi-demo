@@ -17,7 +17,7 @@ import segno
 from psycopg.errors import UniqueViolation
 from psycopg.types.json import Jsonb
 
-from tavi.db.connection import open_connection, transaction
+from tavi.db.connection import pooled_connection, transaction
 from tavi.domain.clabe import detect_sensitive_pii, redact_sensitive_pii
 from tavi.domain.errors import (
     AccountInactiveError,
@@ -433,8 +433,7 @@ class WhatsAppChannelService:
         self._recent_helper_wa_ids[(shop_id, person_id)] = (wa_id, now)
 
     def _assigned_helper_person_ids(self, *, shop_id: str, order_id: str) -> list[str]:
-        conn = open_connection(self._dsn)
-        try:
+        with pooled_connection(self._dsn) as conn:
             rows = conn.execute(
                 """
                 SELECT oa.person_id
@@ -449,8 +448,6 @@ class WhatsAppChannelService:
                 """,
                 (shop_id, order_id),
             ).fetchall()
-        finally:
-            conn.close()
         return [str(r["person_id"]) for r in rows]
 
     def notify_payment_applied(self, notice: PaymentAppliedNotice) -> bool:
@@ -745,8 +742,7 @@ class WhatsAppChannelService:
         include_business_memory: bool,
     ) -> list[dict[str, str]]:
         history: list[dict[str, str]] = []
-        conn = open_connection(self._dsn)
-        try:
+        with pooled_connection(self._dsn) as conn:
             if include_business_memory:
                 mem = conn.execute(
                     """
@@ -784,8 +780,6 @@ class WhatsAppChannelService:
                 """,
                 (shop_id, session_hash),
             ).fetchall()
-        finally:
-            conn.close()
 
         for row in reversed(rows):
             history.append({"role": str(row["role"]), "content": str(row["content"])})
@@ -952,8 +946,7 @@ class WhatsAppChannelService:
 
     def _resolve_linked_actor(self, wa_id: str) -> ActorContext | None:
         wa_hash = hash_wa_id(wa_id)
-        conn = open_connection(self._dsn)
-        try:
+        with pooled_connection(self._dsn) as conn:
             row = conn.execute(
                 """
                 SELECT l.shop_id, l.person_id, m.role, g.id AS client_id, g.scopes
@@ -970,8 +963,6 @@ class WhatsAppChannelService:
                 """,
                 (wa_hash,),
             ).fetchone()
-        finally:
-            conn.close()
 
         if row is None:
             return None

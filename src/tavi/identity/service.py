@@ -11,7 +11,7 @@ import psycopg
 from psycopg.errors import UniqueViolation
 from psycopg.types.json import Jsonb
 
-from tavi.db.connection import open_connection, transaction
+from tavi.db.connection import pooled_connection, transaction
 from tavi.domain.errors import (
     ConflictError,
     ForbiddenError,
@@ -480,8 +480,7 @@ class IdentityService:
         if not raw_token:
             raise UnauthorizedError("Missing client token")
         token_hash = hash_secret(raw_token)
-        conn = open_connection(self._dsn)
-        try:
+        with pooled_connection(self._dsn) as conn:
             row = conn.execute(
                 """
                 SELECT
@@ -500,8 +499,6 @@ class IdentityService:
                 """,
                 (token_hash,),
             ).fetchone()
-        finally:
-            conn.close()
 
         if row is None:
             raise UnauthorizedError("Unknown client token")
@@ -529,8 +526,7 @@ class IdentityService:
         if not raw_session_token:
             raise UnauthorizedError("Missing web session token")
         token_hash = hash_secret(raw_session_token)
-        conn = open_connection(self._dsn)
-        try:
+        with pooled_connection(self._dsn) as conn:
             row = conn.execute(
                 """
                 SELECT
@@ -549,8 +545,6 @@ class IdentityService:
                 """,
                 (token_hash,),
             ).fetchone()
-        finally:
-            conn.close()
 
         if row is None:
             raise UnauthorizedError("Unknown web session")
@@ -616,14 +610,11 @@ class IdentityService:
 
     def resolve_payment_request_shop_id(self, request_id: str) -> str | None:
         """Resolve owning shop_id for a payment_request without leaking data to callers."""
-        conn = open_connection(self._dsn)
-        try:
+        with pooled_connection(self._dsn) as conn:
             row = conn.execute(
                 "SELECT shop_id FROM payment_requests WHERE id = %s",
                 (request_id,),
             ).fetchone()
-        finally:
-            conn.close()
         return str(row["shop_id"]) if row is not None else None
 
     def verify_actor_readonly(
@@ -1169,8 +1160,7 @@ class IdentityService:
         """Verify an identity token and return the server-authenticated person_id."""
         if not raw_token:
             raise UnauthorizedError("Missing identity token")
-        conn = open_connection(self._dsn)
-        try:
+        with pooled_connection(self._dsn) as conn:
             row = conn.execute(
                 """
                 SELECT person_id, status, expires_at
@@ -1179,8 +1169,6 @@ class IdentityService:
                 """,
                 (hash_secret(raw_token),),
             ).fetchone()
-        finally:
-            conn.close()
         if row is None or row["status"] != "active" or row["expires_at"] <= _now_utc():
             raise UnauthorizedError("Invalid or expired identity token")
         return str(row["person_id"])

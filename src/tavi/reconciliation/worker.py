@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 from psycopg.types.json import Jsonb
 
-from tavi.db.connection import open_connection, transaction
+from tavi.db.connection import pooled_connection, transaction
 from tavi.domain.errors import NotFoundError, TransientProviderError, ValidationError
 from tavi.domain.models import PaymentAppliedNotice
 from tavi.domain.money import mxn_decimal_to_cents
@@ -391,7 +391,7 @@ class ReconciliationWorker:
         limit: int = 10,
     ) -> int:
         """Active safety-net polling for recent issued QR/Push attempts if a webhook is delayed."""
-        with open_connection(self._dsn) as conn:
+        with pooled_connection(self._dsn) as conn:
             rows = conn.execute(
                 """
                 SELECT ia.provider_qr_id, ia.provider_qr_string
@@ -807,8 +807,7 @@ class ReconciliationWorker:
         )
 
     def snapshot_stats(self) -> ReconciliationStats:
-        conn = open_connection(self._dsn)
-        try:
+        with pooled_connection(self._dsn) as conn:
             receipts_cnt = int(
                 (conn.execute("SELECT COUNT(*) AS cnt FROM payment_receipts").fetchone() or {})[
                     "cnt"
@@ -837,5 +836,3 @@ class ReconciliationWorker:
                 release_effects=effs_cnt,
                 in_review=[str(r["provider_transaction_id"]) for r in review_rows],
             )
-        finally:
-            conn.close()
