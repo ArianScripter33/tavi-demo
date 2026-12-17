@@ -261,30 +261,43 @@ def test_runtime_discovery_agent_card_whatsapp_flag_and_mcp_streamable_http(dsn:
         assert "wa.me" not in landing.text
 
         # Real MCP Streamable HTTP JSON-RPC handshake + tools/list + tools/call (list_orders).
+        # Verify BOTH /mcp (without trailing slash, no 307 downgrade) and /mcp/ respond 200.
         mcp_headers = {
             "Accept": "application/json, text/event-stream",
             "Content-Type": "application/json",
         }
+        init_payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "tavi-test-client", "version": "0.1.0"},
+            },
+        }
+        init_no_slash = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json=init_payload,
+            follow_redirects=False,
+        )
+        assert init_no_slash.status_code == 200
+        assert "location" not in init_no_slash.headers
+
         init_resp = client.post(
             "/mcp/",
             headers=mcp_headers,
-            json={
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2025-03-26",
-                    "capabilities": {},
-                    "clientInfo": {"name": "tavi-test-client", "version": "0.1.0"},
-                },
-            },
+            json=init_payload,
+            follow_redirects=False,
         )
         assert init_resp.status_code == 200
 
         tools_resp = client.post(
-            "/mcp/",
+            "/mcp",
             headers=mcp_headers,
             json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            follow_redirects=False,
         )
         assert tools_resp.status_code == 200
         tools_body: dict[str, Any] = tools_resp.json()
@@ -292,7 +305,7 @@ def test_runtime_discovery_agent_card_whatsapp_flag_and_mcp_streamable_http(dsn:
         assert tool_names == MCP_ALLOWED_TOOLS
 
         call_resp = client.post(
-            "/mcp/",
+            "/mcp",
             headers=mcp_headers,
             json={
                 "jsonrpc": "2.0",
@@ -303,6 +316,7 @@ def test_runtime_discovery_agent_card_whatsapp_flag_and_mcp_streamable_http(dsn:
                     "arguments": {"client_token": seeded["owner_mcp_token"]},
                 },
             },
+            follow_redirects=False,
         )
         assert call_resp.status_code == 200
         call_body = call_resp.json()

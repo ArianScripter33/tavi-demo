@@ -8,6 +8,8 @@ from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
+from starlette.routing import Route
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from tavi.domain.errors import TaviError, ValidationError
 from tavi.domain.models import PaymentAppliedNotice
@@ -26,6 +28,17 @@ from tavi.web.security import http_origin
 from tavi.web.ui import build_static_assets_router
 from tavi.web.whatsapp.routes import build_whatsapp_router
 from tavi.whatsapp.service import WhatsAppChannelService
+
+
+class _McpAsgiBridge:
+    """Serve Streamable HTTP MCP directly at /mcp and /mcp/ without 307 redirects."""
+
+    def __init__(self, target_app: ASGIApp) -> None:
+        self._target_app = target_app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        forwarded_scope: Scope = {**scope, "path": "/", "raw_path": b"/"}
+        await self._target_app(forwarded_scope, receive, send)
 
 
 def create_app(
@@ -178,5 +191,11 @@ def create_app(
         )
     )
     if mcp_http_app is not None:
-        app.mount("/mcp", mcp_http_app)
+        mcp_bridge = _McpAsgiBridge(mcp_http_app)
+        app.router.routes.append(
+            Route("/mcp", endpoint=mcp_bridge, methods=None, include_in_schema=False)
+        )
+        app.router.routes.append(
+            Route("/mcp/", endpoint=mcp_bridge, methods=None, include_in_schema=False)
+        )
     return app
